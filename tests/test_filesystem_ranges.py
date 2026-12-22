@@ -4,6 +4,7 @@ import asyncio
 import os
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -70,6 +71,49 @@ class FilesystemRangeTests(unittest.TestCase):
         self.assertEqual(self.read(line=2, limit=2), "two\nthree\n")
         with self.assertRaises(RequestError):
             self.read()
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires named pipes")
+    def test_named_pipes_are_rejected_without_waiting_for_a_peer(self):
+        os.mkfifo(self.path)
+
+        async def exercise():
+            for operation in (
+                lambda: self.callbacks.read_text_file(path=str(self.path), session_id="fixture"),
+                lambda: self.callbacks.read_text_file(path=str(self.path), session_id="fixture", limit=1),
+                lambda: self.callbacks.write_text_file(content="x", path=str(self.path), session_id="fixture"),
+            ):
+                with self.assertRaises(RequestError):
+                    await operation()
+
+        # A blocking open would hang; opening both ends releases it so the test fails instead.
+        watchdog = threading.Timer(5, lambda: os.close(os.open(self.path, os.O_RDWR | os.O_NONBLOCK)))
+        watchdog.start()
+        self.addCleanup(watchdog.cancel)
+        asyncio.run(exercise())
+        self.assertTrue(watchdog.is_alive(), "The file bridge waited on a named pipe")
+
+    def test_file_work_leaves_the_event_loop_running(self):
+        for name, request in (
+            ("_fs_read_text_file", lambda: self.callbacks.read_text_file(
+                path=str(self.path), session_id="fixture")),
+            ("_fs_write_text_file", lambda: self.callbacks.write_text_file(
+                content="x", path=str(self.path), session_id="fixture")),
+        ):
+            with self.subTest(name=name):
+                loop_ran = threading.Event()
+                observed = []
+
+                def slow_file_work(params, cwd):
+                    observed.append(loop_ran.wait(timeout=5))
+                    return {"content": ""}
+
+                async def exercise():
+                    asyncio.get_running_loop().call_later(0.05, loop_ran.set)
+                    await request()
+
+                with patch(f"hermes_omp_acp._session.{name}", slow_file_work):
+                    asyncio.run(exercise())
+                self.assertEqual(observed, [True])
 
     def test_redaction_keeps_multiline_context_and_is_forced(self):
         # Synthetic credentials only. Redact once after joining the range, not

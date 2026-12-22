@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from agent.auxiliary_client import _to_async_client
+from agent.runtime_cwd import reset_session_cwd, set_session_cwd
 from providers import get_provider_profile
 
 from hermes_omp_acp.provider import register
@@ -98,6 +99,7 @@ class ProviderTests(unittest.TestCase):
             ({"args": None}, "args"),
             ({"mcp_enabled": "false"}, "mcp_enabled"),
             ({"mcp_enabled": 0}, "mcp_enabled"),
+            ({"inherit_credentials": "false"}, "inherit_credentials"),
             *(
                 ({"stream_limit_bytes": value}, "stream_limit_bytes")
                 for value in (0, -1, True, False, 1.5, "16777216", None)
@@ -105,6 +107,38 @@ class ProviderTests(unittest.TestCase):
         ):
             with self.subTest(settings=settings), self.assertRaisesRegex(ValueError, key):
                 self.configure(**settings)
+
+    def test_provider_credential_inheritance_can_be_disabled(self):
+        args = shlex.join([str(Path(__file__).with_name("acp_peer.py")), "environment"])
+        with patch.dict(os.environ, {
+            "HERMES_OMP_ACP_ARGS": args,
+            "OPENAI_API_KEY": "fixture-provider-key",
+            "SLACK_BOT_TOKEN": "fixture-bot-token",
+        }):
+            for settings, provider_key_inherited in (({}, True), ({"inherit_credentials": False}, False)):
+                with self.subTest(settings=settings):
+                    self.configure(**settings)
+                    with closing(self.client()) as client:
+                        response = client.chat.completions.create(
+                            model="fixture/model", messages=[{"role": "user", "content": "Report"}], timeout=5,
+                        )
+                    self.assertEqual(json.loads(response.choices[0].message.content), {
+                        "OPENAI_API_KEY": provider_key_inherited, "SLACK_BOT_TOKEN": False,
+                    })
+
+    def test_reused_client_follows_each_session_workspace(self):
+        workspaces = [self.home / name for name in ("alpha", "beta")]
+        with closing(self.profile.create_client()) as client:
+            for workspace in workspaces:
+                workspace.mkdir()
+                token = set_session_cwd(str(workspace))
+                try:
+                    client.chat.completions.create(
+                        model="fixture/model", messages=[{"role": "user", "content": "Do the task"}], timeout=5,
+                    )
+                finally:
+                    reset_session_cwd(token)
+                self.assertTrue((workspace / "prompt-executed").exists())
 
     def client(self):
         return self.profile.create_client(acp_cwd=str(self.home))

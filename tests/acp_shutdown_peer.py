@@ -26,13 +26,30 @@ def main():
         elif request["method"] == "session/new":
             _reply(request, {"sessionId": "shutdown-peer", "configOptions": []})
             (Path.cwd() / "shutdown-peer.pid").write_text(str(os.getpid()), encoding="ascii")
+            if mode == "slow-exit":
+                continue
             if mode == "closed-stdio":
                 os.close(sys.stdin.fileno())
                 os.close(sys.stdout.fileno())
             while True:
                 time.sleep(1)
+        elif request["method"] == "session/prompt":
+            sys.stdout.write(json.dumps({
+                "jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": "shutdown-peer",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "DONE"},
+                    },
+                },
+            }) + "\n")
+            _reply(request, {"stopReason": "end_turn"})
         else:
             break
+    if mode == "slow-exit":
+        (Path.cwd() / "teardown-started").touch()
+        while True:
+            time.sleep(1)
 
 
 if __name__ == "__main__":

@@ -23,6 +23,7 @@ The limitation does not mean every write is blocked. An operation that does not 
 The plugin's ACP filesystem callbacks also enforce these checks:
 
 - File paths must be absolute and resolve within the session's working directory.
+- Only regular files can be read or written; named pipes, devices, and directories are rejected.
 - Reads and writes are subject to Hermes's file safety checks.
 - File content returned by reads is passed through Hermes's secret redaction.
 - A positive `fs/read_text_file` `limit` applies even when `line` is omitted or
@@ -35,6 +36,13 @@ The plugin's ACP filesystem callbacks also enforce these checks:
 - A `fs/write_text_file` request that requires interactive write approval is rejected by the bridge.
 
 These checks describe the ACP filesystem callbacks, not every possible OMP tool execution path. The [session implementation](../hermes_omp_acp/_session.py) applies Hermes's shared safety and redaction helpers.
+
+## Conversation content
+
+Each completion sends the conversation to OMP as text. Earlier tool calls keep
+their names, arguments, and IDs, and tool results identify the call they answer.
+Images, audio, and file attachments are not forwarded: OMP receives a placeholder
+saying that the attachment was omitted.
 
 ## MCP configuration compatibility
 
