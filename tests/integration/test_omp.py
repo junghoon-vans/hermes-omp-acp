@@ -263,6 +263,32 @@ assert get_running_pid() is None, "The test gateway did not stop"
         self.assertIn(self.token, result.stdout.splitlines())
         self.assert_native_read_and_model_selection()
 
+    def test_omp_fallback_to_another_model_is_an_error(self):
+        from hermes_omp_acp.errors import ACPError
+
+        self.endpoint.failing_models = {"model-a"}
+        version = subprocess.run(
+            [os.environ["OMP_INTEGRATION_COMMAND"], "--version"], text=True, capture_output=True, check=True,
+        ).stdout.strip().rpartition("/")[2]
+        # OMP before 17.2 does not tell the ACP client about a switch. There, check
+        # that a failing model is not replaced when no fallback is configured.
+        reports_switch = tuple(map(int, version.split(".")[:2])) >= (17, 2)
+        (self.root / ".omp" / "agent" / "config.yml").write_text(json.dumps({"retry": {
+            "maxRetries": 1, "baseDelayMs": 10,
+            "fallbackChains": {"fixture/model-a": ["fixture/model-b"]} if reports_switch else {},
+        }}))
+        with closing(self.profile.create_client(acp_cwd=str(self.root))) as client:
+            def request():
+                return client.chat.completions.create(
+                    model="fixture/model-a", messages=[{"role": "user", "content": "Hello"}], timeout=60,
+                )
+            if reports_switch:
+                with self.assertRaisesRegex(ACPError, "switched to 'fixture/model-b'"):
+                    request()
+            else:
+                request()
+                self.assertEqual({item["model"] for item in self.endpoint.requests}, {"model-a"})
+
     def test_gateway_style_agent_resolves_omitted_launch_arguments(self):
         result_path = self.root / "agent-result.json"
         script = """

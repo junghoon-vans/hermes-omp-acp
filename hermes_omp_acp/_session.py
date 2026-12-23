@@ -556,6 +556,9 @@ class _SessionCallbacks:
         self.request_context = request_context
         self.text_parts: list[str] = []
         self.reasoning_parts: list[str] = []
+        self.expected_model: str | None = None
+        self.replacement_model: str | None = None
+        self.model_replaced = asyncio.Event()
         self.initializing = True
         self.initialize_request_id: int | str | None = None
         self.initialize_response: Mapping[str, Any] | None = None
@@ -593,15 +596,27 @@ class _SessionCallbacks:
             return
         params = _as_mapping(event.message.get("params"))
         update_data = _as_mapping(params.get("update"))
+        kind = str(update_data.get("sessionUpdate") or update_data.get("session_update") or "").strip()
+        if kind == "config_option_update":
+            self._check_model(update_data)
+            return
         content = _as_mapping(update_data.get("content"))
         text = str(content.get("text") or "")
         if not text:
             return
-        kind = str(update_data.get("sessionUpdate") or update_data.get("session_update") or "").strip()
         if kind == "agent_message_chunk":
             self.text_parts.append(text)
         elif kind == "agent_thought_chunk":
             self.reasoning_parts.append(text)
+
+    def _check_model(self, update: Mapping[str, Any]) -> None:
+        """Latch the first switch away from the selected model, even if OMP reverts it."""
+        if self.expected_model is None or self.replacement_model is not None:
+            return
+        current = (_model_config_option(update) or {}).get("currentValue")
+        if current is not None and current != self.expected_model:
+            self.replacement_model = str(current)
+            self.model_replaced.set()
 
     async def session_update(self, session_id: str, update: Any, **kwargs: Any) -> None:
         # The synchronous stream observer has already consumed this update.
@@ -845,11 +860,24 @@ class ACPRuntime:
             context.prompt_task = response_task
         exit_task = asyncio.create_task(state.process.wait())
         read_failure_task = asyncio.create_task(state.stdout.failure_ready.wait())
+        model_replaced_task = asyncio.create_task(state.callbacks.model_replaced.wait())
         try:
             await asyncio.wait(
-                (response_task, exit_task, read_failure_task),
+                (response_task, exit_task, read_failure_task, model_replaced_task),
                 return_when=asyncio.FIRST_COMPLETED,
             )
+            if state.callbacks.replacement_model is not None and not context.cancel_requested:
+                if not response_task.done():
+                    # Stop the replacement model before it does more work.
+                    await self._notify_prompt_cancel(context)
+                raise ACPError(
+                    f"OMP ACP switched to {state.callbacks.replacement_model!r} instead of requested model "
+                    f"{state.callbacks.expected_model!r} during the prompt.",
+                    phase="model_selection",
+                    method=method,
+                    prompt_dispatched=context.prompt_dispatched,
+                    failure_kind="deterministic",
+                )
             # The SDK resolves a preceding wire response before it reads EOF.
             # Prefer that result even when the EOF/exit waiter settles together.
             if response_task.done():
@@ -890,7 +918,7 @@ class ACPRuntime:
                     prompt_dispatched=context.prompt_dispatched,
                     cause=exc,
                 ) from _safe_cause(exc)
-            if isinstance(exc, ACPCancelledError):
+            if isinstance(exc, (ACPCancelledError, ACPError)):
                 raise
             rpc_code = getattr(exc, "code", None)
             if type(rpc_code) is not int:
@@ -949,10 +977,11 @@ class ACPRuntime:
         finally:
             if context.prompt_task is response_task:
                 context.prompt_task = None
-            for pending in (response_task, exit_task, read_failure_task):
+            tasks = (response_task, exit_task, read_failure_task, model_replaced_task)
+            for pending in tasks:
                 if not pending.done():
                     pending.cancel()
-            await asyncio.gather(response_task, exit_task, read_failure_task, return_exceptions=True)
+            await asyncio.gather(*tasks, return_exceptions=True)
             # Also close an SDK coroutine whose guarded task never started.
             awaitable.close()
 
@@ -1144,6 +1173,7 @@ class ACPRuntime:
                                 prompt_dispatched=False,
                                 failure_kind="deterministic",
                             )
+                        state.callbacks.expected_model = requested_model
                     prompt_response = await self._request(
                         state,
                         "session/prompt",

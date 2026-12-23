@@ -74,8 +74,13 @@ def _render_message_content(content: Any) -> str:
     return str(content).strip()
 
 
+def accepts_tool_calls(tools: Any, tool_choice: Any) -> bool:
+    """Whether the caller offered tools; otherwise ``<tool_call>`` text is only text."""
+    return bool(tools) and tool_choice != "none"
+
+
 def build_completion(
-    response_text: str, reasoning: str, model: str | None, *, stop_reason: str
+    response_text: str, reasoning: str, model: str | None, *, stop_reason: str, allow_tool_calls: bool
 ) -> Any:
     if stop_reason == "cancelled":
         raise ACPCancelledError("OMP ACP prompt cancelled.")
@@ -95,7 +100,7 @@ def build_completion(
             method="session/prompt",
             prompt_dispatched=True,
         )
-    if stop_reason == "end_turn":
+    if stop_reason == "end_turn" and allow_tool_calls:
         tool_calls, cleaned_text = extract_tool_calls_from_text(response_text)
     else:
         tool_calls, cleaned_text = [], response_text

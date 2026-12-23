@@ -115,15 +115,25 @@ class CompletionOutcomeTests(unittest.TestCase):
         self.assertFalse(verdict.retryable)
         self.assertFalse(verdict.should_fallback)
 
+    def test_tool_call_text_stays_text_when_no_tool_was_offered(self):
+        tools = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+        for options in ({}, {"tools": []}, {"tools": tools, "tool_choice": "none"}):
+            with self.subTest(options=options), closing(self.client("end_turn-tools")) as client:
+                choice = client.chat.completions.create(**self.request(), **options).choices[0]
+                self.assertEqual(choice.finish_reason, "stop")
+                self.assertFalse(choice.message.tool_calls)
+                self.assertIn("<tool_call>", choice.message.content)
+
     def test_only_successful_complete_tool_calls_are_executable(self):
+        tools = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
         with closing(self.client("end_turn-tools")) as client:
-            response = client.chat.completions.create(**self.request())
+            response = client.chat.completions.create(**self.request(), tools=tools)
         self.assertEqual(response.choices[0].finish_reason, "tool_calls")
         tool_call = response.choices[0].message.tool_calls[0]
         self.assertEqual(tool_call.function.name, "lookup")
         self.assertEqual(json.loads(tool_call.function.arguments), {"query": "value"})
         with closing(self.client("max_tokens-incomplete")) as client:
-            truncated = client.chat.completions.create(**self.request())
+            truncated = client.chat.completions.create(**self.request(), tools=tools)
         self.assertEqual(truncated.choices[0].finish_reason, "length")
         self.assertFalse(truncated.choices[0].message.tool_calls)
 
