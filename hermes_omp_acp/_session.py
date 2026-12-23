@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import asyncio.subprocess as aio_subprocess
+import logging
 import os
 import shlex
+import stat
 import tempfile
 import threading
 from collections.abc import AsyncGenerator, Coroutine, Mapping
@@ -38,6 +40,8 @@ from agent.runtime_cwd import resolve_agent_cwd
 
 from .errors import ACPCancelledError, ACPError, ACPTimeoutError, _safe_cause, _safe_detail
 from .mcp import load_mcp_servers
+
+logger = logging.getLogger(__name__)
 
 
 # Command catalogs and tool results can exceed asyncio's default 64 KiB line limit.
@@ -224,7 +228,8 @@ async def _bounded_spawn_agent_process(*args: Any, **kwargs: Any) -> AsyncGenera
             manager, process, (None, None, None), shutdown_timeout,
         )
         if cleanup_error is not None:
-            raise cleanup_error
+            # The session already produced its result; teardown cannot undo it.
+            logger.warning("OMP ACP cleanup failed after a completed session (%s).", type(cleanup_error).__name__)
         if interrupted:
             raise asyncio.CancelledError
 
@@ -273,11 +278,11 @@ def _resolve_home_dir() -> str:
         return tempfile.gettempdir()
 
 
-def _build_subprocess_env() -> dict[str, str]:
+def _build_subprocess_env(*, inherit_credentials: bool) -> dict[str, str]:
     from hermes_constants import apply_subprocess_home_env
     from tools.environments.local import hermes_subprocess_env
 
-    env = hermes_subprocess_env(inherit_credentials=True)
+    env = hermes_subprocess_env(inherit_credentials=inherit_credentials)
     env["HOME"] = _resolve_home_dir()
     apply_subprocess_home_env(env)
     return env
@@ -402,6 +407,18 @@ def _ensure_path_within_cwd(path_text: str, cwd: str, *, verb: str) -> Path:
     return resolved
 
 
+def _regular_file_opener(path: str, flags: int) -> int:
+    """Open without waiting on a FIFO peer, then reject anything but a regular file."""
+    descriptor = os.open(path, flags | getattr(os, "O_NONBLOCK", 0), 0o666)
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise PermissionError(f"Path '{path}' is not a regular file.")
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
 def _fs_read_text_file(params: Mapping[str, Any], cwd: str) -> dict[str, str]:
     path = _ensure_path_within_cwd(str(params.get("path") or ""), cwd, verb="Read")
     if block_error := get_read_block_error(str(path)):
@@ -410,8 +427,8 @@ def _fs_read_text_file(params: Mapping[str, Any], cwd: str) -> dict[str, str]:
     start = line - 1 if isinstance(line, int) and line > 1 else 0
     count = limit if isinstance(limit, int) and limit > 0 else None
     try:
-        if start or count is not None:
-            with path.open(encoding="utf-8-sig") as stream:
+        with open(path, encoding="utf-8-sig", opener=_regular_file_opener) as stream:
+            if start or count is not None:
                 # Keep splitlines semantics (including Unicode separators) without
                 # reading the rest of the file for a bounded request.
                 lines = (part for physical in stream for part in physical.splitlines(keepends=True))
@@ -423,8 +440,8 @@ def _fs_read_text_file(params: Mapping[str, Any], cwd: str) -> dict[str, str]:
                     if count is not None and len(selected) >= count:
                         break
                 content = "".join(selected)
-        else:
-            content = path.read_text(encoding="utf-8-sig")
+            else:
+                content = stream.read()
     except FileNotFoundError:
         content = ""
     if content:
@@ -441,7 +458,8 @@ def _fs_write_text_file(params: Mapping[str, Any], cwd: str) -> None:
             f"Write denied: '{path}' requires interactive approval and cannot be written through the ACP file bridge."
         )
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(str(params.get("content") or ""), encoding="utf-8")
+    with open(path, "w", encoding="utf-8", opener=_regular_file_opener) as stream:
+        stream.write(str(params.get("content") or ""))
 
 
 class _StderrDiagnostics:
@@ -501,6 +519,12 @@ def _process_exit_error(
     return RuntimeError(f"{message}: {stderr_text}" if stderr_text else message)
 
 
+def _disarm_deadline(deadline: asyncio.Timeout) -> None:
+    """Keep a received result once only the separately bounded teardown remains."""
+    if not deadline.expired():
+        deadline.reschedule(None)
+
+
 def _request_phase(method: str) -> str:
     if method == "initialize":
         return "initialize"
@@ -554,6 +578,8 @@ class _SessionCallbacks:
         self.cwd = cwd
         self.allow_file_requests = allow_file_requests
         self.request_context = request_context
+        # File work runs off the event loop; keep it in request order.
+        self._file_lock = asyncio.Lock()
         self.text_parts: list[str] = []
         self.reasoning_parts: list[str] = []
         self.initializing = True
@@ -624,7 +650,10 @@ class _SessionCallbacks:
     ) -> ReadTextFileResponse:
         self._ensure_file_access("fs/read_text_file")
         try:
-            result = _fs_read_text_file({"path": path, "line": line, "limit": limit}, self.cwd)
+            async with self._file_lock:
+                result = await asyncio.to_thread(
+                    _fs_read_text_file, {"path": path, "line": line, "limit": limit}, self.cwd,
+                )
         except Exception as exc:
             raise RequestError(-32602, str(exc)) from exc
         return ReadTextFileResponse(content=result["content"])
@@ -638,7 +667,8 @@ class _SessionCallbacks:
     ) -> None:
         self._ensure_file_access("fs/write_text_file")
         try:
-            _fs_write_text_file({"path": path, "content": content}, self.cwd)
+            async with self._file_lock:
+                await asyncio.to_thread(_fs_write_text_file, {"path": path, "content": content}, self.cwd)
         except Exception as exc:
             raise RequestError(-32602, str(exc)) from exc
 
@@ -682,6 +712,7 @@ class ACPRuntime:
         command: str | None = None,
         args: list[str] | None = None,
         mcp_enabled: bool = True,
+        inherit_credentials: bool = True,
         stream_limit_bytes: int = DEFAULT_STREAM_LIMIT_BYTES,
     ):
         self._stream_limit_bytes = _resolve_stream_limit_bytes(stream_limit_bytes)
@@ -689,8 +720,9 @@ class ACPRuntime:
         self._acp_args = list(
             acp_args if acp_args is not None else args if args is not None else _resolve_args()
         )
-        self._acp_cwd = str(Path(acp_cwd or resolve_agent_cwd()).resolve())
+        self._acp_cwd = str(Path(acp_cwd).resolve()) if acp_cwd else None
         self._mcp_enabled = mcp_enabled
+        self._inherit_credentials = inherit_credentials
         self._is_closed = False
         self._active_processes: set[asyncio.subprocess.Process] = set()
         self._active_tasks: dict[
@@ -975,12 +1007,14 @@ class ACPRuntime:
                 failure_kind="deterministic",
                 cause=exc,
             ) from _safe_cause(exc)
+        # Hermes caches clients across sessions, so resolve its workspace per session.
+        cwd = self._acp_cwd or str(resolve_agent_cwd().resolve())
         task, generation = self._begin_session(request_context)
         process: asyncio.subprocess.Process | None = None
         stderr_task: asyncio.Task[None] | None = None
         stderr_tail = _StderrDiagnostics()
         callbacks = _SessionCallbacks(
-            self._acp_cwd,
+            cwd,
             allow_file_requests=allow_file_requests,
             request_context=request_context,
         )
@@ -990,8 +1024,8 @@ class ACPRuntime:
                     callbacks,
                     self._acp_command,
                     *self._acp_args,
-                    env=_build_subprocess_env(),
-                    cwd=self._acp_cwd,
+                    env=_build_subprocess_env(inherit_credentials=self._inherit_credentials),
+                    cwd=cwd,
                     transport_kwargs={
                         "stderr": aio_subprocess.PIPE,
                         "shutdown_timeout": _SHUTDOWN_TIMEOUT,
@@ -1047,7 +1081,7 @@ class ACPRuntime:
                     session = await self._request(
                         state,
                         "session/new",
-                        connection.new_session(cwd=self._acp_cwd, mcp_servers=mcp_servers),
+                        connection.new_session(cwd=cwd, mcp_servers=mcp_servers),
                     )
                     session_data = _as_mapping(session)
                     if not str(session_data.get("sessionId") or "").strip():
@@ -1096,7 +1130,7 @@ class ACPRuntime:
     async def run(self, prompt: str, model: str | None, timeout_seconds: float) -> tuple[str, str, str]:
         request_context = _RequestContext()
         try:
-            async with asyncio.timeout(timeout_seconds):
+            async with asyncio.timeout(timeout_seconds) as deadline:
                 async with self._session(request_context=request_context) as state:
                     requested_model = str(model or "").strip()
                     if requested_model:
@@ -1152,6 +1186,7 @@ class ACPRuntime:
                             prompt=[TextContentBlock(type="text", text=prompt)],
                         ),
                     )
+                    _disarm_deadline(deadline)
                     return (
                         "".join(state.callbacks.text_parts),
                         "".join(state.callbacks.reasoning_parts),
@@ -1202,8 +1237,9 @@ class ACPRuntime:
 
     async def list_models(self, timeout_seconds: float) -> list[str]:
         try:
-            async with asyncio.timeout(timeout_seconds):
+            async with asyncio.timeout(timeout_seconds) as deadline:
                 async with self._session(allow_file_requests=False) as state:
+                    _disarm_deadline(deadline)
                     return _session_model_ids(state.session)
         except (ACPError, ACPCancelledError) as exc:
             exc.__context__ = None

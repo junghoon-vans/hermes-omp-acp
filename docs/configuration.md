@@ -76,6 +76,7 @@ plugins:
         command: omp
         args: [acp]
         mcp_enabled: true
+        inherit_credentials: true
         stream_limit_bytes: 16777216
 ```
 
@@ -84,11 +85,34 @@ plugins:
 | `command` | `omp` | Executable name on the Hermes process's `PATH`, or an absolute executable path. |
 | `args` | `[acp]` | Complete argument list as a YAML list of strings. Include `acp` when launching OMP directly. Use `[]` for a wrapper that needs no arguments. |
 | `mcp_enabled` | `true` | Forward active definitions from OMP's global MCP file into completion sessions. Use a YAML boolean, not a quoted string. |
+| `inherit_credentials` | `true` | Pass provider and tool credentials from the Hermes environment to OMP. See [Credentials passed to OMP](#credentials-passed-to-omp). Use a YAML boolean. |
 | `stream_limit_bytes` | `16777216` (16 MiB) | Maximum incoming ACP JSONL message size in bytes, excluding the terminating newline. Must be a positive YAML integer; zero, negative values, booleans, strings, and null are rejected. |
 
 Plugin settings are read when the provider is registered. Start a new Hermes process after changing them; restart a running gateway. These settings apply to model discovery, CLI requests, gateway requests, and auxiliary clients. Model discovery always skips MCP configuration and server startup.
 
 The stream limit applies to each incoming ACP message, not the total conversation or model context. ACP's [stdio specification](https://agentclientprotocol.com/protocol/v1/transports) defines newline-delimited JSON-RPC messages without a fixed size ceiling. Without an explicit limit, the Python SDK inherits asyncio's 64 KiB reader default; command catalogs and tool results can exceed it. Increase `stream_limit_bytes` if a legitimate message exceeds the default. Larger limits permit more memory to be buffered per active session; there is no unlimited setting.
+
+### Credentials passed to OMP
+
+By default, OMP inherits provider and tool credentials, such as `OPENAI_API_KEY`
+and `ANTHROPIC_API_KEY`, from the environment that runs Hermes. OMP can use them
+for authentication, and commands or tools it runs may be able to read them.
+Hermes removes its bot, GitHub, and remote-compute secrets in either mode.
+
+If OMP authenticates from its own stored credentials, stop passing them:
+
+```yaml
+plugins:
+  entries:
+    omp-acp-provider:
+      settings:
+        inherit_credentials: false
+```
+
+This applies to model discovery and completions. OMP then cannot use credentials
+that exist only in the Hermes environment, including any that MCP definitions
+expect from it. Hermes decides which variables count as credentials; other
+variables are still inherited, so this is not a sandbox.
 
 ## Environment overrides
 

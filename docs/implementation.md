@@ -42,7 +42,7 @@ Terminal prompt outcomes are preserved rather than treating every partial answer
 
 Returned completions retain `acp_stop_reason`; buffered stream deltas also retain the stop reason and refusal metadata. Only `end_turn` can produce executable extracted tool calls, so cancelled or limited partial tool-call text cannot run as a Hermes tool.
 
-One timeout budget covers initialization, session creation, model selection, and prompting. Requests also monitor child-process exit so a dead peer reports its failure instead of waiting for the response deadline. Child shutdown can take additional time. Each session tracks its own process and response buffers; `close()` stops active requests and their processes.
+One timeout budget covers initialization, session creation, model selection, and prompting. Requests also monitor child-process exit so a dead peer reports its failure instead of waiting for the response deadline. The deadline ends once the prompt response (or model catalog) arrives, so separately bounded child shutdown can take additional time without discarding the result. A cleanup failure after a result is logged, not raised. Each session tracks its own process and response buffers; `close()` stops active requests and their processes.
 
 The plugin composes the SDK's public `spawn_stdio_transport` and `connect_to_agent` APIs. A delegating `StreamReader` signals terminal stdout reads to the runtime, which fails a pending RPC with `ConnectionError` on clean EOF even when the child remains alive. The SDK is still the only stdout reader; complete responses take precedence over subsequent EOF. The runtime refuses new RPCs after an observed terminal read failure. No SDK internals are patched or second stdout consumer started, and clean EOF does not enter the SDK's receive-error callback.
 
@@ -50,7 +50,7 @@ The plugin composes the SDK's public `spawn_stdio_transport` and `connect_to_age
 
 Cleanup retains the normal two-second graceful shutdown, but also bounds stdin close, termination, kill, and child reaping. Repeated cancellation cannot abandon that cleanup, and cleanup crossing the request deadline does not replace an already-raised request failure with a timeout. These bounds apply to the owned OMP child, not an arbitrary descendant process tree.
 
-The client uses an explicit session workspace when supplied, otherwise Hermes's logical working-directory resolver. Model discovery disables filesystem callbacks, skips MCP configuration loading, and sends an empty `mcpServers` list. Completion sessions forward the supported global OMP MCP definitions as described below.
+The client uses an explicit session workspace when supplied, otherwise Hermes's logical working-directory resolver, evaluated for each ACP session because Hermes can reuse one client across sessions. Filesystem callbacks run in a worker thread, in request order, so file I/O does not block the caller's event loop; redacting a very large file can still pause it briefly because Python's regex engine holds the interpreter lock. Model discovery disables filesystem callbacks, skips MCP configuration loading, and sends an empty `mcpServers` list. Completion sessions forward the supported global OMP MCP definitions as described below.
 
 Native ACP permission requests are cancelled by the plugin's own callback, preserving the previous behavior. See [Known limitations](limitations.md#native-acp-approval-requests) for the permission and filesystem policies.
 

@@ -119,6 +119,8 @@ class Peer(Agent):
                 tool_call=ToolCallUpdate(tool_call_id="fixture-operation", title="Run a protected operation"),
             )
             text = f"permission outcome: {decision.outcome.outcome}"
+        elif self.mode == "environment":
+            text = json.dumps({name: name in os.environ for name in ("OPENAI_API_KEY", "SLACK_BOT_TOKEN")})
         elif self.mode == "filesystem-ranges":
             results = []
             for bounds in ({}, {"line": 1}, {"line": 2}, {"line": 6}):
