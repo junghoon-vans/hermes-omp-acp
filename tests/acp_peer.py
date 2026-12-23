@@ -15,6 +15,7 @@ from acp import (
 )
 from acp.schema import (
     AvailableCommandsUpdate,
+    ConfigOptionUpdate,
     InitializeResponse,
     NewSessionResponse,
     PermissionOption,
@@ -109,8 +110,32 @@ class Peer(Agent):
         self.model = model_id
         return {}
 
+    async def cancel(self, session_id, **kwargs):
+        (self.cwd / "prompt-cancelled").write_text("cancelled")
+
+    async def _announce_model(self, session_id, model):
+        await self.client.session_update(
+            session_id=session_id,
+            update=ConfigOptionUpdate.model_validate({
+                "sessionUpdate": "config_option_update",
+                "configOptions": [{**OPTIONS[0], "currentValue": model}],
+            }),
+        )
+
     async def prompt(self, prompt, session_id, **kwargs):
         (self.cwd / "prompt-executed").write_text("executed")
+
+        if self.mode == "model-switch-running":
+            await self._announce_model(session_id, "fixture/default")
+            while not (self.cwd / "prompt-cancelled").exists():
+                await asyncio.sleep(0.01)
+            return PromptResponse(stop_reason="cancelled")
+        if self.mode == "model-switch-reverted":
+            await self._announce_model(session_id, "fixture/default")
+        if self.mode in ("model-switch-reverted", "model-unchanged"):
+            await self._announce_model(session_id, "fixture/model")
+            await self.client.session_update(session_id=session_id, update=update_agent_message_text("answer"))
+            return PromptResponse(stop_reason="end_turn")
 
         if self.mode == "permission":
             decision = await self.client.request_permission(

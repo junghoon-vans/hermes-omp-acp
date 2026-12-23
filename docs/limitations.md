@@ -16,6 +16,27 @@ This is an explicit policy of the standalone client, not an inherited Copilot ha
 
 Hermes-owned tool calls are a separate path: when a model response returns a tool call for Hermes to execute, Hermes applies its own tool and approval mechanisms. That does not establish approval support for OMP's native ACP requests.
 
+### Tool calls in OMP's text
+
+ACP has no field for Hermes tool calls, so OMP returns them as `<tool_call>` text
+that the provider converts. Without offered tools, or with `tool_choice: none`,
+that text is left alone. When tools are offered, the provider cannot tell a real
+call from one that OMP quotes from a file or web page. Hermes rejects names it has
+not enabled and applies its approval rules to the rest, so keep approvals on for
+tools with side effects.
+
+## Model changes during a request
+
+OMP can move to another model while answering, for example through
+`retry.fallbackChains`, which a project's own OMP configuration can also set. If
+you requested a model, the provider stops the request and reports the switch. Work
+done before the switch is not undone, and the request is not retried.
+
+This needs OMP 17.2.0 or later. Earlier versions do not report the change, so the
+answer can come from the other model. With those versions, leave
+`retry.fallbackChains` empty and set `contextPromotion.enabled: false` in OMP's
+configuration; OMP 15.7.6 enables context promotion by default.
+
 ## What this means for writes
 
 The limitation does not mean every write is blocked. An operation that does not require a native permission request may execute under OMP's configured policy. The plugin does not change that policy.
