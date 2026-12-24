@@ -46,6 +46,7 @@ class OmpACPClient:
         command: str | None = None,
         args: list[str] | None = None,
         mcp_enabled: bool = True,
+        inherit_credentials: bool = True,
         stream_limit_bytes: int = DEFAULT_STREAM_LIMIT_BYTES,
         **_: Any,
     ):
@@ -59,6 +60,7 @@ class OmpACPClient:
             command=command,
             args=args,
             mcp_enabled=mcp_enabled,
+            inherit_credentials=inherit_credentials,
             stream_limit_bytes=stream_limit_bytes,
         )
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create_chat_completion))

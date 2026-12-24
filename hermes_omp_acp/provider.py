@@ -90,6 +90,7 @@ def _classify_acp_error(
 @dataclass
 class OmpACPProfile(ProviderProfile):
     mcp_enabled: bool = True
+    inherit_credentials: bool = True
     stream_limit_bytes: int = DEFAULT_STREAM_LIMIT_BYTES
     classify_api_error: Any = field(init=False, repr=False)
 
@@ -107,6 +108,7 @@ class OmpACPProfile(ProviderProfile):
         client_kwargs.setdefault("api_key", self.name)
         client_kwargs.setdefault("base_url", self.base_url)
         client_kwargs.setdefault("mcp_enabled", self.mcp_enabled)
+        client_kwargs.setdefault("inherit_credentials", self.inherit_credentials)
         client_kwargs.setdefault("stream_limit_bytes", self.stream_limit_bytes)
         return OmpACPClient(**client_kwargs)
 
@@ -127,6 +129,7 @@ def register():
     command = settings.get("command", "omp")
     args = settings.get("args", ["acp"])
     mcp_enabled = settings.get("mcp_enabled", True)
+    inherit_credentials = settings.get("inherit_credentials", True)
     stream_limit_bytes = validate_stream_limit_bytes(
         settings.get("stream_limit_bytes", DEFAULT_STREAM_LIMIT_BYTES)
     )
@@ -136,6 +139,8 @@ def register():
         raise ValueError("omp-acp-provider.settings.args must be a list of strings")
     if not isinstance(mcp_enabled, bool):
         raise ValueError("omp-acp-provider.settings.mcp_enabled must be a boolean")
+    if not isinstance(inherit_credentials, bool):
+        raise ValueError("omp-acp-provider.settings.inherit_credentials must be a boolean")
 
     register_provider(OmpACPProfile(
         name="omp-acp",
@@ -148,6 +153,7 @@ def register():
         process_command=command,
         process_args=tuple(args),
         mcp_enabled=mcp_enabled,
+        inherit_credentials=inherit_credentials,
         stream_limit_bytes=stream_limit_bytes,
         process_command_env_vars=("HERMES_OMP_ACP_COMMAND",),
         process_args_env_var="HERMES_OMP_ACP_ARGS",

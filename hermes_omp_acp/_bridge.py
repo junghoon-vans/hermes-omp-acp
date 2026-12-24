@@ -30,6 +30,8 @@ _PROMPT_PREAMBLE = (
     ),
     "If no tool is needed, answer normally.",
 )
+# ACP prompts are sent as text only, so these content parts cannot be forwarded.
+_MEDIA_PART_TYPES = {"image", "image_url", "input_image", "audio", "input_audio", "file", "input_file"}
 
 
 def format_messages_as_prompt(
@@ -40,14 +42,62 @@ def format_messages_as_prompt(
 ) -> str:
     sections: list[str] = [*_PROMPT_PREAMBLE, *render_tool_bridge_sections(tools, tool_choice)]
     transcript: list[str] = []
+    tool_names: dict[str, str] = {}
     for message in (item for item in messages if isinstance(item, dict)):
         role = str(message.get("role") or "unknown").strip().lower()
-        if rendered := _render_message_content(message.get("content")):
-            transcript.append(f"{_ROLE_LABELS.get(role, 'Context')}:\n{rendered}")
+        label = _ROLE_LABELS.get(role, "Context")
+        rendered = _render_message_content(message.get("content"))
+        if role == "assistant":
+            calls = _render_tool_calls(message.get("tool_calls"), tool_names)
+            rendered = "\n".join(part for part in (rendered, *calls) if part)
+        elif role == "tool":
+            label += _tool_result_origin(message, tool_names)
+            # An empty result still tells the model that the call completed.
+            rendered = rendered or "(empty result)"
+        if rendered:
+            transcript.append(f"{label}:\n{rendered}")
     if transcript:
         sections.append("Conversation transcript:\n\n" + "\n\n".join(transcript))
     sections.append("Continue the conversation from the latest user request.")
     return "\n\n".join(section.strip() for section in sections if section and section.strip())
+
+
+def _render_tool_calls(tool_calls: Any, tool_names: dict[str, str]) -> list[str]:
+    """Render prior calls in the requested output shape, recording names by call id."""
+    rendered = []
+    for call in tool_calls or ():
+        function = call.get("function") if isinstance(call, dict) else None
+        if not isinstance(function, dict):
+            continue
+        call_id, name = str(call.get("id") or ""), str(function.get("name") or "")
+        if call_id:
+            tool_names[call_id] = name
+        payload = json.dumps({
+            "id": call_id,
+            "type": "function",
+            "function": {"name": name, "arguments": function.get("arguments")},
+        }, ensure_ascii=False)
+        rendered.append(f"<tool_call>{payload}</tool_call>")
+    return rendered
+
+
+def _tool_result_origin(message: dict[str, Any], tool_names: dict[str, str]) -> str:
+    call_id = str(message.get("tool_call_id") or "")
+    name = tool_names.get(call_id) or str(message.get("name") or "")
+    origin = {key: value for key, value in (("tool_call_id", call_id), ("name", name)) if value}
+    return f" {json.dumps(origin, ensure_ascii=False)}" if origin else ""
+
+
+def _render_content_part(part: Any) -> str:
+    if isinstance(part, str):
+        return part
+    if not isinstance(part, dict):
+        return ""
+    if isinstance(part.get("text"), str):
+        return part["text"].strip()
+    if part.get("type") in _MEDIA_PART_TYPES:
+        return f"[{part['type']} attachment omitted: the OMP ACP provider forwards text only]"
+    return ""
 
 
 def _render_message_content(content: Any) -> str:
@@ -60,17 +110,7 @@ def _render_message_content(content: Any) -> str:
             return content["content"].strip()
         return json.dumps(content, ensure_ascii=True)
     if isinstance(content, list):
-        parts = [
-            item if isinstance(item, str) else item["text"].strip()
-            for item in content
-            if isinstance(item, str)
-            or (
-                isinstance(item, dict)
-                and isinstance(item.get("text"), str)
-                and item["text"].strip()
-            )
-        ]
-        return "\n".join(parts).strip()
+        return "\n".join(part for part in map(_render_content_part, content) if part).strip()
     return str(content).strip()
 
 

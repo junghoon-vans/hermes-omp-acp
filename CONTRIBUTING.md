@@ -62,7 +62,15 @@ Install `uv`, then build the distribution from the repository root:
 uv build --out-dir dist
 ```
 
-CI builds the root distribution and checks both artifacts with Twine. To run the same metadata check locally after building:
+CI builds the root distribution in a separate job and checks both artifacts with Twine. That job installs only the build dependencies locked by hash in [`.github/build-constraints.txt`](.github/build-constraints.txt). After changing `[build-system].requires`, or to update the lock, regenerate it:
+
+```sh
+printf 'hatchling>=1.27,<2\nPyYAML>=6,<7\n' | uv pip compile - \
+  --universal --python-version 3.11 --generate-hashes --no-header \
+  --upgrade -o .github/build-constraints.txt
+```
+
+To run the same metadata check locally after building:
 
 ```sh
 uvx --from twine twine check --strict dist/*
@@ -116,7 +124,7 @@ Run Hermes from that same environment, enable the `omp-acp-provider` plugin, and
 
 ### Production release
 
-After the TestPyPI install check succeeds, create and publish a GitHub Release for the same tag in the repository's **Releases** page. Publishing the GitHub Release starts the production path; a pushed tag alone does not publish to PyPI, and `workflow_dispatch` remains TestPyPI-only. The release workflow requires the full reusable CI suite and promotes the exact tested wheel and sdist artifacts without rebuilding them. Verify the production release contains the expected version and both artifacts.
+After the TestPyPI install check succeeds, create and publish a GitHub Release for the same tag in the repository's **Releases** page. Publishing the GitHub Release starts the production path; a pushed tag alone does not publish to PyPI, and `workflow_dispatch` remains TestPyPI-only. The release workflow requires the full reusable CI suite and promotes the exact tested wheel and sdist artifacts without rebuilding them. The build job records their SHA-256 checksums before any test code runs, and the publish job refuses files that do not match. Verify the production release contains the expected version and both artifacts.
 
 ### Failure and version handling
 

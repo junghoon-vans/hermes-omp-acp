@@ -11,23 +11,64 @@ on:
         description: Immutable commit to validate for publication
         required: true
         type: string
+    outputs:
+      digests:
+        description: SHA-256 checksums of the built distributions, in sha256sum format
+        value: ${{ jobs.build.outputs.digests }}
 
 permissions:
   contents: read
 
 jobs:
+  # Published files come from this job only. Keep third-party code other than the
+  # hash-locked build backend, and shared caches, out of it.
+  build:
+    name: Build distributions
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      digests: ${{ steps.digest.outputs.digests }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version: "0.13.8"
+          python-version: "3.14"
+          enable-cache: false
+      - name: Build with hash-locked dependencies
+        run: uv build --out-dir dist --build-constraints .github/build-constraints.txt --require-hashes
+      - name: Record checksums
+        id: digest
+        working-directory: dist
+        run: |
+          {
+            echo 'digests<<END_OF_DIGESTS'
+            sha256sum -- *.whl *.tar.gz
+            echo 'END_OF_DIGESTS'
+          } | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: provider-distributions
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+          if-no-files-found: error
+
   pm-git-install:
     name: Hermes 0.22.5 PM Git install / Python 3.14
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref || github.sha }}
-      - uses: astral-sh/setup-uv@v10.3.0
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
         with:
           python-version: "3.14"
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: NousResearch/hermes-agent
           ref: bf0203a794a07aac3ff764972ab9087baa4e4f4e
@@ -41,6 +82,7 @@ jobs:
 
   compatibility:
     name: ${{ matrix.name }}
+    needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -55,30 +97,29 @@ jobs:
             hermes_ref: v2026.9.21
             hermes_extra: acp
             omp: "15.7.6"
-            upload_artifact: false
           - name: Latest Hermes / OMP
             python: "3.14"
             hermes_ref: latest
             hermes_extra: acp
             omp: latest
-            upload_artifact: false
           - name: Hermes 0.22.5 / latest OMP (all extras)
             python: "3.14"
             hermes_ref: bf0203a794a07aac3ff764972ab9087baa4e4f4e
             hermes_extra: all
             omp: latest
-            upload_artifact: true
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref || github.sha }}
-      - uses: astral-sh/setup-uv@v10.3.0
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
         with:
           python-version: ${{ matrix.python }}
-      - name: Build distributions
-        run: |
-          uv build --out-dir dist
-          uvx --from twine twine check --strict dist/*
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: provider-distributions
+          path: dist
+      - name: Check distribution metadata
+        run: uvx --from twine==7.0.0 twine check --strict dist/*
       - name: Resolve the official Hermes revision
         id: hermes
         env:
@@ -93,7 +134,7 @@ jobs:
           sha=$(gh api "repos/NousResearch/hermes-agent/commits/$ref" --jq '.sha')
           echo "ref=$sha" >> "$GITHUB_OUTPUT"
           echo "Hermes ref: $ref ($sha)"
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: NousResearch/hermes-agent
           ref: ${{ steps.hermes.outputs.ref }}
@@ -184,7 +225,7 @@ jobs:
               f"provider: {sdk_requirement}; installed SDK: {sdk_version}"
           )
           PY
-      - uses: oven-sh/setup-bun@v2.2.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: latest
       - name: Install the OMP release
@@ -208,9 +249,3 @@ jobs:
         run: |
           export PYTHONPATH="$GITHUB_WORKSPACE/.hermes-upstream"
           uv run --project .hermes-upstream --no-sync python -P -m unittest discover -s tests/integration -v
-      - uses: actions/upload-artifact@v4
-        if: matrix.upload_artifact == true
-        with:
-          name: provider-distributions
-          path: dist/*
-          if-no-files-found: error

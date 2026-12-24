@@ -55,6 +55,9 @@ class NativeOmpTests(unittest.TestCase):
                 }}},
             },
             "memory": {"memory_enabled": False, "user_profile_enabled": False},
+            # Otherwise Hermes 1.x leaves a detached default-plugin installer
+            # downloading into this home while the test deletes it.
+            "security": {"allow_lazy_installs": False},
         }))
         preserve = {
             "PATH", "PYTHONPATH", "TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL", "SYSTEMROOT",
