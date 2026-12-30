@@ -65,6 +65,9 @@ class NativeOmpTests(unittest.TestCase):
         environment = {key: value for key, value in os.environ.items() if key in preserve}
         environment.update({
             "HOME": str(self.root), "HERMES_HOME": str(hermes_home),
+            # Hermes can install default plugins in a detached process that
+            # outlives CLI chat and races cleanup of the temporary profile.
+            "HERMES_DISABLE_LAZY_INSTALLS": "1",
             "PI_CODING_AGENT_DIR": str(agent_dir), "PYTHONDONTWRITEBYTECODE": "1",
             "OMP_INTEGRATION_COMMAND": str(Path(command).resolve()),
         })
