@@ -4,7 +4,21 @@ on:
   push:
     branches: [main]
     tags: ['v*']
+    # GitHub does not apply path filters to tag pushes.
+    paths: &nix_packaging_paths
+      - '.github/workflows/nix.yml'
+      - '.github/scripts/prepare_release.py'
+      - 'flake.nix'
+      - 'flake.lock'
+      - 'nix/**'
+      - 'pyproject.toml'
+      - 'hatch_build.py'
+      - 'plugin.yaml'
+      - 'hermes_omp_acp/skill_resources.py'
+      - 'hermes_omp_acp/skills/**'
+      - 'skills/**'
   pull_request:
+    paths: *nix_packaging_paths
   workflow_dispatch:
 
 permissions:
