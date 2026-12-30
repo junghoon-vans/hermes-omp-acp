@@ -24,7 +24,7 @@ jobs:
       - uses: actions/setup-python@v5
         if: github.ref_type == 'tag'
         with:
-          python-version: '3.14'
+          python-version: '3.15'
       - name: Install manifest parser
         if: github.ref_type == 'tag'
         run: python -m pip install 'PyYAML>=6,<7'
