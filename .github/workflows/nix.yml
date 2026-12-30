@@ -14,8 +14,7 @@ on:
       - 'pyproject.toml'
       - 'hatch_build.py'
       - 'plugin.yaml'
-      - 'hermes_omp_acp/skill_resources.py'
-      - 'hermes_omp_acp/skills/**'
+      - 'hermes_omp_acp/**'
       - 'skills/**'
   pull_request:
     paths: *nix_packaging_paths
