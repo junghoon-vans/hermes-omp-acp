@@ -4,7 +4,20 @@ on:
   push:
     branches: [main]
     tags: ['v*']
+    # GitHub does not apply path filters to tag pushes.
+    paths: &nix_packaging_paths
+      - '.github/workflows/nix.yml'
+      - '.github/scripts/prepare_release.py'
+      - 'flake.nix'
+      - 'flake.lock'
+      - 'nix/**'
+      - 'pyproject.toml'
+      - 'hatch_build.py'
+      - 'plugin.yaml'
+      - 'hermes_omp_acp/**'
+      - 'skills/**'
   pull_request:
+    paths: *nix_packaging_paths
   workflow_dispatch:
 
 permissions:
@@ -21,10 +34,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: cachix/install-nix-action@v31
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         if: github.ref_type == 'tag'
         with:
-          python-version: '3.14'
+          python-version: '3.15'
       - name: Install manifest parser
         if: github.ref_type == 'tag'
         run: python -m pip install 'PyYAML>=6,<7'
