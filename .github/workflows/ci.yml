@@ -208,7 +208,7 @@ jobs:
         run: |
           export PYTHONPATH="$GITHUB_WORKSPACE/.hermes-upstream"
           uv run --project .hermes-upstream --no-sync python -P -m unittest discover -s tests/integration -v
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: matrix.upload_artifact == true
         with:
           name: provider-distributions
