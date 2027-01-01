@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import asyncio.subprocess as aio_subprocess
+import json
 import os
 import shlex
 import tempfile
@@ -182,6 +183,39 @@ class _EOFReader(asyncio.StreamReader):
             raise failure from None
 
 
+class _SessionWriter(asyncio.StreamWriter):
+    """Correlate model RPCs at the SDK sender's actual write boundary."""
+
+    def __init__(self, writer: asyncio.StreamWriter, callbacks: _SessionCallbacks) -> None:
+        self._writer = writer
+        self._callbacks = callbacks
+
+    def write(self, data: bytes | bytearray | memoryview) -> None:
+        callbacks = self._callbacks
+        context = callbacks.request_context
+        if callbacks.wire_method is not None and callbacks.wire_id is None:
+            frame = json.loads(data.tobytes() if isinstance(data, memoryview) else data)
+            method = frame.get("method")
+            if method == callbacks.wire_method and "id" in frame:
+                if method == "session/prompt" and context.model_mismatch is not None:
+                    # The latched event wakes _request. Leave the SDK sender alive for cleanup.
+                    context.prompt_dispatched = False
+                    return
+                self._writer.write(data)
+                callbacks.wire_id = frame["id"]
+                if method == "session/prompt":
+                    context.prompt_dispatched = True
+                return
+        self._writer.write(data)
+
+    async def drain(self) -> None:
+        await self._writer.drain()
+
+    def __del__(self, warnings: Any = None) -> None:
+        # The SDK transport owns the original writer and closes it.
+        pass
+
+
 @asynccontextmanager
 async def _spawn_agent_connection(
     callbacks: Any, command: str, *args: str,
@@ -193,7 +227,7 @@ async def _spawn_agent_connection(
         command, *args, env=env, cwd=cwd, **dict(transport_kwargs or {}),
     ) as (reader, writer, process):
         stdout = _EOFReader(reader)
-        connection = connect_to_agent(callbacks, writer, stdout, **kwargs)
+        connection = connect_to_agent(callbacks, _SessionWriter(writer, callbacks), stdout, **kwargs)
         try:
             yield connection, process, stdout
         finally:
@@ -541,6 +575,7 @@ class _RequestContext:
     prompt_task: asyncio.Task[Any] | None = None
     cancel_task: asyncio.Task[Any] | None = None
     cancel_requested: bool = False
+    model_mismatch: ACPError | None = None
 
 
 class _SessionCallbacks:
@@ -556,6 +591,12 @@ class _SessionCallbacks:
         self.request_context = request_context
         self.text_parts: list[str] = []
         self.reasoning_parts: list[str] = []
+        self.expected_model: str | None = None
+        self.model_replaced = asyncio.Event()
+        self.wire_method: str | None = None
+        self.wire_id: int | str | None = None
+        self.selection_accepted = False
+        self.model_tracking_done = False
         self.initializing = True
         self.initialize_request_id: int | str | None = None
         self.initialize_response: Mapping[str, Any] | None = None
@@ -580,28 +621,55 @@ class _SessionCallbacks:
                     or event.message["id"] == self.initialize_request_id
                 ):
                     self.initialize_response = event.message
-        # ACP's observer runs after the JSON-RPC frame has been drained to stdin.
-        if (
-            event.direction == StreamDirection.OUTGOING
-            and event.message.get("method") == "session/prompt"
-        ):
-            self.request_context.prompt_dispatched = True
+        if event.direction != StreamDirection.INCOMING:
             return
-        # The SDK dispatches callbacks in background tasks. Ingest updates on
-        # receipt so a prompt response cannot overtake its final text chunks.
-        if event.direction != StreamDirection.INCOMING or event.message.get("method") != "session/update":
+        message = event.message
+        if "method" not in message and message.get("id") == self.wire_id and self.wire_id is not None:
+            if self.wire_method in ("session/set_config_option", "session/set_model") and "result" in message:
+                self.selection_accepted = True
+            elif self.wire_method == "session/prompt":
+                self.model_tracking_done = True
             return
-        params = _as_mapping(event.message.get("params"))
+        # Ingest updates synchronously, in wire order, before SDK callbacks.
+        if message.get("method") != "session/update":
+            return
+        params = _as_mapping(message.get("params"))
+        if params.get("sessionId") != self.request_context.session_id:
+            return
         update_data = _as_mapping(params.get("update"))
+        kind = str(update_data.get("sessionUpdate") or update_data.get("session_update") or "").strip()
+        if kind == "config_option_update":
+            self._check_model(update_data)
+            return
         content = _as_mapping(update_data.get("content"))
         text = str(content.get("text") or "")
         if not text:
             return
-        kind = str(update_data.get("sessionUpdate") or update_data.get("session_update") or "").strip()
         if kind == "agent_message_chunk":
             self.text_parts.append(text)
         elif kind == "agent_thought_chunk":
             self.reasoning_parts.append(text)
+
+    def _check_model(self, update: Mapping[str, Any]) -> None:
+        """Latch the first switch away from the selected model, even if OMP reverts it."""
+        context = self.request_context
+        if (not self.selection_accepted or self.model_tracking_done
+                or self.expected_model is None or context.model_mismatch is not None):
+            return
+        current = (_model_config_option(update) or {}).get("currentValue")
+        if current is None or current == self.expected_model:
+            return
+        dispatched = context.prompt_dispatched is True
+        timing = "during the prompt" if dispatched else "before the prompt"
+        context.model_mismatch = ACPError(
+            f"OMP ACP switched to {str(current)!r} instead of requested model "
+            f"{self.expected_model!r} {timing}.",
+            phase="model_selection",
+            method=self.wire_method,
+            prompt_dispatched=dispatched,
+            failure_kind="deterministic",
+        )
+        self.model_replaced.set()
 
     async def session_update(self, session_id: str, update: Any, **kwargs: Any) -> None:
         # The synchronous stream observer has already consumed this update.
@@ -781,7 +849,7 @@ class ACPRuntime:
                 context.connection.cancel(context.session_id),
                 timeout=_CANCEL_SEND_TIMEOUT,
             )
-        except (Exception, asyncio.CancelledError):
+        except Exception:
             return False
 
         prompt_task = context.prompt_task
@@ -789,7 +857,7 @@ class ACPRuntime:
             return False
         try:
             await asyncio.wait_for(asyncio.shield(prompt_task), timeout=_CANCEL_CONFIRM_TIMEOUT)
-        except (TimeoutError, asyncio.CancelledError):
+        except TimeoutError:
             return False
         except Exception:
             # A terminal RPC error also confirms that the prompt has settled.
@@ -828,8 +896,11 @@ class ACPRuntime:
         context = state.request_context
         context.phase = _request_phase(method)
         context.method = method
+        if method in ("session/set_config_option", "session/set_model", "session/prompt"):
+            state.callbacks.wire_method = method
+            state.callbacks.wire_id = None
         if method == "session/prompt":
-            context.prompt_dispatched = None
+            context.prompt_dispatched = False
 
         async def guarded_request() -> Any:
             # Check inside the task, immediately before SDK registration: EOF
@@ -838,6 +909,10 @@ class ACPRuntime:
                 if method == "session/prompt":
                     context.prompt_dispatched = False
                 raise state.stdout.failure
+            if method == "session/prompt" and context.model_mismatch is not None:
+                raise context.model_mismatch
+            if method == "session/prompt":
+                context.prompt_dispatched = None
             return await awaitable
 
         response_task = asyncio.create_task(guarded_request())
@@ -845,11 +920,26 @@ class ACPRuntime:
             context.prompt_task = response_task
         exit_task = asyncio.create_task(state.process.wait())
         read_failure_task = asyncio.create_task(state.stdout.failure_ready.wait())
+        model_replaced_task = asyncio.create_task(state.callbacks.model_replaced.wait())
+        stopping_replacement = False
         try:
             await asyncio.wait(
-                (response_task, exit_task, read_failure_task),
+                (response_task, exit_task, read_failure_task, model_replaced_task),
                 return_when=asyncio.FIRST_COMPLETED,
             )
+            if (mismatch := context.model_mismatch) is not None and not context.cancel_requested:
+                if method == "session/prompt" and context.prompt_dispatched is True and not response_task.done():
+                    # Stop the replacement model before it does more work.
+                    stopping_replacement = True
+                    await self._notify_prompt_cancel(context)
+                if context.cancel_requested:
+                    raise ACPCancelledError(
+                        "OMP ACP request was interrupted.",
+                        phase=context.phase,
+                        method=method,
+                        prompt_dispatched=context.prompt_dispatched,
+                    )
+                raise mismatch
             # The SDK resolves a preceding wire response before it reads EOF.
             # Prefer that result even when the EOF/exit waiter settles together.
             if response_task.done():
@@ -867,7 +957,9 @@ class ACPRuntime:
             await _wait_for_stderr(state.stderr_task)
             raise _process_exit_error(state.process, state.stderr_tail)
         except asyncio.CancelledError as exc:
-            if method == "session/prompt" and not context.cancel_requested and not response_task.done():
+            if (method == "session/prompt" and not context.cancel_requested
+                    and not stopping_replacement and not response_task.done()
+                    and (context.model_mismatch is None or context.model_mismatch.prompt_dispatched)):
                 # Native task cancellation and the request deadline are local
                 # to this session. Notify its peer before abandoning the turn,
                 # without changing the caller's cancellation/timeout exception.
@@ -890,7 +982,7 @@ class ACPRuntime:
                     prompt_dispatched=context.prompt_dispatched,
                     cause=exc,
                 ) from _safe_cause(exc)
-            if isinstance(exc, ACPCancelledError):
+            if isinstance(exc, (ACPCancelledError, ACPError)):
                 raise
             rpc_code = getattr(exc, "code", None)
             if type(rpc_code) is not int:
@@ -949,10 +1041,11 @@ class ACPRuntime:
         finally:
             if context.prompt_task is response_task:
                 context.prompt_task = None
-            for pending in (response_task, exit_task, read_failure_task):
+            tasks = (response_task, exit_task, read_failure_task, model_replaced_task)
+            for pending in tasks:
                 if not pending.done():
                     pending.cancel()
-            await asyncio.gather(response_task, exit_task, read_failure_task, return_exceptions=True)
+            await asyncio.gather(*tasks, return_exceptions=True)
             # Also close an SDK coroutine whose guarded task never started.
             awaitable.close()
 
@@ -1112,6 +1205,7 @@ class ACPRuntime:
                                 failure_kind="deterministic",
                             )
                         method, params = selection
+                        state.callbacks.expected_model = requested_model
                         if method == "session/set_config_option":
                             result = await self._request(
                                 state,
@@ -1182,6 +1276,8 @@ class ACPRuntime:
                     prompt_dispatched=request_context.prompt_dispatched,
                     cause=exc,
                 )
+            elif request_context.model_mismatch is not None:
+                failure = request_context.model_mismatch
             else:
                 failure_kind = (
                     "outcome_unknown"

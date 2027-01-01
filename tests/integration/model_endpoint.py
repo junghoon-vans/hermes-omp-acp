@@ -11,12 +11,16 @@ class ModelEndpoint:
         self.requests = []
         self.errors = []
         self.tool_name = "read"
+        self.failing_models = set()
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
                 request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 owner.requests.append(request)
+                if request["model"] in owner.failing_models:
+                    self.send_error(503, "fixture model is unavailable")
+                    return
                 tools = [message for message in request["messages"] if message["role"] == "tool"]
                 if tools:
                     match = re.search(r"NATIVE_READ_[a-f0-9]{16}", json.dumps(tools))

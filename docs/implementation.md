@@ -24,7 +24,7 @@ Each completion opens a new OMP process and ACP session, sending the conversatio
 
 Initialization must return the protocol version supported by the installed SDK. An unsupported or invalid version is a terminal negotiation failure before session creation or prompting; model discovery returns unavailable rather than an apparently usable model list. Unknown optional capability fields remain compatible.
 
-When a model is explicitly requested, the client selects it in that same session before sending the prompt, using `session/set_config_option` or the legacy `session/set_model` method. Unavailable models, selection errors, and returned model mismatches abort the completion instead of falling back to OMP's default. When no current model is returned, the successful selection RPC is the acknowledgement. Omitting the model allows the session default.
+When a model is explicitly requested, the client selects it in that same session before sending the prompt, using `session/set_config_option` or the legacy `session/set_model` method. Unavailable models, selection errors, and returned model mismatches abort the completion instead of falling back to OMP's default. When no current model is returned, the successful selection RPC is the acknowledgement. After selection, a `config_option_update` naming another model cancels the prompt and fails the completion, even if OMP later switches back. Omitting the model allows the session default.
 
 Synchronous completions run the SDK on a local event loop; asynchronous completions use the caller's event loop. Model discovery retains Hermes's synchronous interface and uses a worker thread when called from an existing event loop. That worker preserves the caller's context.
 
@@ -40,7 +40,7 @@ Terminal prompt outcomes are preserved rather than treating every partial answer
 | `cancelled` | `InterruptedError`, not successful partial output, retry, or fallback. |
 | `refusal` | Original refusal text and standard refusal metadata, not an invented transport or content-filter error. |
 
-Returned completions retain `acp_stop_reason`; buffered stream deltas also retain the stop reason and refusal metadata. Only `end_turn` can produce executable extracted tool calls, so cancelled or limited partial tool-call text cannot run as a Hermes tool.
+Returned completions retain `acp_stop_reason`; buffered stream deltas also retain the stop reason and refusal metadata. Only `end_turn` on a request that offers tools can produce executable extracted tool calls, so cancelled or limited partial tool-call text cannot run as a Hermes tool.
 
 One timeout budget covers initialization, session creation, model selection, and prompting. Requests also monitor child-process exit so a dead peer reports its failure instead of waiting for the response deadline. Child shutdown can take additional time. Each session tracks its own process and response buffers; `close()` stops active requests and their processes.
 

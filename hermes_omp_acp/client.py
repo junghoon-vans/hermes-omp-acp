@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from ._bridge import (
+    accepts_tool_calls,
     build_completion,
     completion_to_stream_chunks,
     format_messages_as_prompt,
@@ -98,7 +99,10 @@ class OmpACPClient:
         response_text, reasoning, stop_reason = asyncio.run(
             self._runtime.run(prompt_text, model, _effective_timeout(kwargs.get("timeout")))
         )
-        return build_completion(response_text, reasoning, model, stop_reason=stop_reason)
+        return build_completion(
+            response_text, reasoning, model, stop_reason=stop_reason,
+            allow_tool_calls=accepts_tool_calls(kwargs.get("tools"), kwargs.get("tool_choice")),
+        )
 
     def _create_chat_completion(self, **kwargs: Any) -> Any:
         try:
@@ -122,7 +126,10 @@ class OmpACPClient:
             model,
             _effective_timeout(kwargs.get("timeout")),
         )
-        completion = build_completion(response_text, reasoning, model, stop_reason=stop_reason)
+        completion = build_completion(
+            response_text, reasoning, model, stop_reason=stop_reason,
+            allow_tool_calls=accepts_tool_calls(kwargs.get("tools"), kwargs.get("tool_choice")),
+        )
         if not kwargs.get("stream"):
             return completion
 

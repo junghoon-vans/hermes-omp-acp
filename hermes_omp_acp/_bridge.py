@@ -24,11 +24,6 @@ _ROLE_LABELS = {
 _PROMPT_PREAMBLE = (
     "You are being used as the active ACP agent backend for Hermes.",
     "Use ACP capabilities to complete tasks.",
-    (
-        "IMPORTANT: If you take an action with a tool, you MUST output tool calls using "
-        "<tool_call>{...}</tool_call> blocks with JSON exactly in OpenAI function-call shape."
-    ),
-    "If no tool is needed, answer normally.",
 )
 
 
@@ -38,7 +33,16 @@ def format_messages_as_prompt(
     tools: list[dict[str, Any]] | None = None,
     tool_choice: Any = None,
 ) -> str:
-    sections: list[str] = [*_PROMPT_PREAMBLE, *render_tool_bridge_sections(tools, tool_choice)]
+    sections: list[str] = [*_PROMPT_PREAMBLE]
+    if accepts_tool_calls(tools, tool_choice):
+        sections.extend((
+            (
+                "IMPORTANT: If you take an action with a Hermes tool, you MUST output tool calls using "
+                "<tool_call>{...}</tool_call> blocks with JSON exactly in OpenAI function-call shape."
+            ),
+            "If no Hermes tool is needed, answer normally.",
+            *render_tool_bridge_sections(tools, tool_choice),
+        ))
     transcript: list[str] = []
     for message in (item for item in messages if isinstance(item, dict)):
         role = str(message.get("role") or "unknown").strip().lower()
@@ -74,8 +78,13 @@ def _render_message_content(content: Any) -> str:
     return str(content).strip()
 
 
+def accepts_tool_calls(tools: Any, tool_choice: Any) -> bool:
+    """Whether the caller offered tools; otherwise ``<tool_call>`` text is only text."""
+    return bool(tools) and tool_choice != "none"
+
+
 def build_completion(
-    response_text: str, reasoning: str, model: str | None, *, stop_reason: str
+    response_text: str, reasoning: str, model: str | None, *, stop_reason: str, allow_tool_calls: bool
 ) -> Any:
     if stop_reason == "cancelled":
         raise ACPCancelledError("OMP ACP prompt cancelled.")
@@ -95,7 +104,7 @@ def build_completion(
             method="session/prompt",
             prompt_dispatched=True,
         )
-    if stop_reason == "end_turn":
+    if stop_reason == "end_turn" and allow_tool_calls:
         tool_calls, cleaned_text = extract_tool_calls_from_text(response_text)
     else:
         tool_calls, cleaned_text = [], response_text
