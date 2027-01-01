@@ -11,7 +11,7 @@ import shlex
 import stat
 import tempfile
 import threading
-from collections.abc import AsyncGenerator, Coroutine, Mapping
+from collections.abc import AsyncGenerator, Callable, Coroutine, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
 from contextvars import copy_context
@@ -491,7 +491,7 @@ def _fs_read_text_file(params: Mapping[str, Any], cwd: str) -> dict[str, str]:
     return {"content": content}
 
 
-def _fs_write_text_file(params: Mapping[str, Any], cwd: str) -> None:
+def _fs_write_text_file(params: Mapping[str, Any], cwd: str, *, begin_mutation: Callable[[], None]) -> None:
     path = _ensure_path_within_cwd(str(params.get("path") or ""), cwd, verb="Write")
     if denied := get_write_denied_error(str(path)):
         raise PermissionError(denied)
@@ -499,6 +499,7 @@ def _fs_write_text_file(params: Mapping[str, Any], cwd: str) -> None:
         raise PermissionError(
             f"Write denied: '{path}' requires interactive approval and cannot be written through the ACP file bridge."
         )
+    begin_mutation()
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8", opener=_regular_file_opener) as stream:
         stream.write(str(params.get("content") or ""))
@@ -803,12 +804,18 @@ class _SessionCallbacks:
                 if self.request_context.file_requests_stopped.is_set():
                     raise PermissionError("ACP file writes have stopped for this session.")
 
-                def write_if_active() -> None:
+                def begin_mutation() -> None:
                     with self._write_start_lock:
                         if self.request_context.file_requests_stopped.is_set():
                             raise PermissionError("ACP file writes have stopped for this session.")
                         self._write_started = True
-                    _fs_write_text_file({"path": path, "content": content}, self.cwd)
+
+                def write_if_active() -> None:
+                    if self.request_context.file_requests_stopped.is_set():
+                        raise PermissionError("ACP file writes have stopped for this session.")
+                    _fs_write_text_file(
+                        {"path": path, "content": content}, self.cwd, begin_mutation=begin_mutation,
+                    )
 
                 self._write_started = False
                 worker = asyncio.create_task(asyncio.to_thread(write_if_active))

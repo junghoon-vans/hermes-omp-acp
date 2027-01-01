@@ -102,14 +102,13 @@ def _render_tool_calls(tool_calls: Any, tool_names: dict[str, str]) -> list[str]
         return []
     rendered = []
 
-    def historical_value(value: Any, *, redact: bool = False) -> str:
+    def historical_arguments(value: Any) -> str:
         try:
-            if redact:
-                value = _redact_decoded_values(value)
+            value = _redact_decoded_values(value)
             encoded = json.dumps(value, ensure_ascii=False)
         except (TypeError, ValueError, RecursionError):
             return '"[unserializable historical value omitted]"'
-        if redact and not isinstance(value, str):
+        if not isinstance(value, str):
             encoded = redact_sensitive_text(encoded, force=True)
         return _history_json(encoded)
 
@@ -120,9 +119,11 @@ def _render_tool_calls(tool_calls: Any, tool_names: dict[str, str]) -> list[str]
         call_id, name = str(call.get("id") or ""), str(function.get("name") or "")
         if call_id:
             tool_names[call_id] = name
+        safe_id = json.dumps(redact_sensitive_text(call_id, force=True), ensure_ascii=False)
+        safe_name = json.dumps(redact_sensitive_text(name, force=True), ensure_ascii=False)
         rendered.append(
-            f"Historical tool call: id={historical_value(call_id)}, "
-            f"name={historical_value(name)}, arguments={historical_value(function.get('arguments'), redact=True)}"
+            f"Historical tool call: id={_history_json(safe_id)}, name={_history_json(safe_name)}, "
+            f"arguments={historical_arguments(function.get('arguments'))}"
         )
     return rendered
 
@@ -138,7 +139,10 @@ def _tool_result_origin(message: dict[str, Any], tool_names: dict[str, str]) -> 
         first = next(matches, "")
         if next(matches, None) is None:
             name = first
-    origin = {key: value for key, value in (("tool_call_id", call_id), ("name", name)) if value}
+    origin = {
+        key: redact_sensitive_text(value, force=True)
+        for key, value in (("tool_call_id", call_id), ("name", name)) if value
+    }
     return f" {_history_json(origin)}" if origin else ""
 
 

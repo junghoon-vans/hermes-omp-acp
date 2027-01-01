@@ -70,6 +70,28 @@ class TranscriptTests(unittest.TestCase):
         self.assertEqual(json.loads(metadata), {"tool_call_id": value, "name": value})
         self.assertIn("actual result", history)
 
+    def test_tool_metadata_redacts_credentials_without_breaking_result_matching(self):
+        fixture = 'opaque"metadata\\credential'
+        self.addCleanup(clear_vault_redaction_values)
+        register_vault_redaction_value(fixture)
+        call_id = f"id-{fixture}"
+        name = f"lookup-{fixture}"
+        prompt = format_messages_as_prompt([
+            {"role": "assistant", "tool_calls": [_call(call_id, name, "{}")]},
+            {"role": "tool", "tool_call_id": call_id, "content": "found"},
+        ])
+        history = prompt.split("Conversation transcript:", 1)[1]
+        call = history.split("Historical tool call: id=", 1)[1].split(", arguments=", 1)[0]
+        for field in call.split(", name="):
+            self.assertNotIn(fixture, json.loads(json.loads(field)))
+        metadata = history.split("Tool ", 1)[1].split(":\n", 1)[0]
+        origin = json.loads(metadata)
+        self.assertNotIn(fixture, origin["tool_call_id"])
+        self.assertTrue(origin["tool_call_id"].startswith("id-"))
+        self.assertNotIn(fixture, origin["name"])
+        self.assertTrue(origin["name"].startswith("lookup-"))
+        self.assertIn(":\nfound", history)
+
     def test_historical_arguments_redact_secrets_even_when_normal_redaction_is_disabled(self):
         secret = "sk-fixture-credential-for-tests-0123456789"
         arguments = {"token": secret, "path": "visible.txt"}

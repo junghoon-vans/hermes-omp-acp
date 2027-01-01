@@ -105,7 +105,9 @@ class FilesystemRangeTests(unittest.TestCase):
                 loop_ran = threading.Event()
                 observed = []
 
-                def slow_file_work(params, cwd):
+                def slow_file_work(params, cwd, *, begin_mutation=None):
+                    if begin_mutation is not None:
+                        begin_mutation()
                     observed.append(loop_ran.wait(timeout=5))
                     return {"content": ""}
 
@@ -117,13 +119,42 @@ class FilesystemRangeTests(unittest.TestCase):
                     asyncio.run(exercise())
                 self.assertEqual(observed, [True])
 
+    def test_stop_during_write_path_validation_does_not_truncate_target(self):
+        self.path.write_text("original", encoding="utf-8")
+        validating = threading.Event()
+        release = threading.Event()
+
+        def resolve(*args, **kwargs):
+            validating.set()
+            if not release.wait(5):
+                raise RuntimeError("path validation was not released")
+            return self.path
+
+        async def exercise():
+            request = asyncio.create_task(self.callbacks.write_text_file(
+                content="replacement", path=str(self.path), session_id="fixture",
+            ))
+            try:
+                self.assertTrue(await asyncio.to_thread(validating.wait, 2))
+                self.assertFalse(await asyncio.wait_for(self.callbacks.drain_file_workers(), 2))
+                with self.assertRaisesRegex(RequestError, "file writes have stopped"):
+                    await request
+            finally:
+                release.set()
+                await asyncio.gather(request, return_exceptions=True)
+
+        with patch("hermes_omp_acp._session._ensure_path_within_cwd", side_effect=resolve):
+            asyncio.run(exercise())
+        self.assertEqual(self.path.read_text(encoding="utf-8"), "original")
+
     def test_cancelled_write_is_drained_and_queued_write_cannot_mutate(self):
         async def exercise():
             started = threading.Event()
             release = threading.Event()
             writes = []
 
-            def delayed_write(params, cwd):
+            def delayed_write(params, cwd, *, begin_mutation):
+                begin_mutation()
                 started.set()
                 if not release.wait(5):
                     raise RuntimeError("write was not released")
@@ -167,7 +198,8 @@ class FilesystemRangeTests(unittest.TestCase):
             runtime = ACPRuntime(mcp_enabled=False)
             owner, _ = runtime._begin_session(context)
 
-            def delayed_write(params, cwd):
+            def delayed_write(params, cwd, *, begin_mutation):
+                begin_mutation()
                 started.set()
                 if not release.wait(5):
                     raise RuntimeError("write was not released")
@@ -208,7 +240,8 @@ class FilesystemRangeTests(unittest.TestCase):
             runtime = ACPRuntime(mcp_enabled=False)
             owner, _ = runtime._begin_session(self.callbacks.request_context)
 
-            def delayed_write(params, cwd):
+            def delayed_write(params, cwd, *, begin_mutation):
+                begin_mutation()
                 started.set()
                 release.wait(2)
                 finished.set()
@@ -244,7 +277,8 @@ class FilesystemRangeTests(unittest.TestCase):
             finish_cancel = asyncio.Event()
             writes = []
 
-            def delayed_write(params, cwd):
+            def delayed_write(params, cwd, *, begin_mutation):
+                begin_mutation()
                 writes.append(params["content"])
                 if params["content"] == "first":
                     started.set()
@@ -395,7 +429,8 @@ class FilesystemRangeTests(unittest.TestCase):
             started = threading.Event()
             release = threading.Event()
 
-            def failing_write(params, cwd):
+            def failing_write(params, cwd, *, begin_mutation):
+                begin_mutation()
                 started.set()
                 if not release.wait(5):
                     raise RuntimeError("write was not released")
