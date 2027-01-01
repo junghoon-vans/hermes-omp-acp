@@ -121,6 +121,26 @@ class ModelWireOrderTests(unittest.IsolatedAsyncioTestCase):
                 await runtime._request(state, "session/prompt", prompt())
         self.assertFalse(sent)
         self.assertIs(raised.exception.prompt_dispatched, False)
+        self.assertIn("before the prompt", str(raised.exception))
+
+    async def test_switch_during_model_selection_wait_reports_before_prompt(self):
+        async def select():
+            self.select()
+            self.callbacks.observe(update("replacement"))
+            return {}
+
+        async def wait_forever():
+            await asyncio.Event().wait()
+
+        state = SimpleNamespace(
+            callbacks=self.callbacks, request_context=self.context,
+            process=SimpleNamespace(wait=wait_forever),
+            stdout=SimpleNamespace(failure=None, failure_ready=asyncio.Event()),
+        )
+        runtime = ACPRuntime(command="unused", args=[])
+        with self.assertRaisesRegex(ACPError, "before the prompt") as raised:
+            await runtime._request(state, "session/set_config_option", select())
+        self.assertIs(raised.exception.prompt_dispatched, False)
 
     async def test_caller_cancel_during_replacement_stop_is_preserved(self):
         self.select()

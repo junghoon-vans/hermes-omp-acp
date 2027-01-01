@@ -920,9 +920,14 @@ class ACPRuntime:
                         method=method,
                         prompt_dispatched=context.prompt_dispatched,
                     )
+                timing = (
+                    "before the prompt"
+                    if method != "session/prompt" or context.prompt_dispatched is False
+                    else "during the prompt"
+                )
                 raise ACPError(
                     f"OMP ACP switched to {state.callbacks.replacement_model!r} instead of requested model "
-                    f"{state.callbacks.expected_model!r} during the prompt.",
+                    f"{state.callbacks.expected_model!r} {timing}.",
                     phase="model_selection",
                     method=method,
                     prompt_dispatched=context.prompt_dispatched,
