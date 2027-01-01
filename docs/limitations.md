@@ -54,9 +54,9 @@ The entry's map key becomes the ACP server name. Omitted argument lists and envi
 
 ### Feature and version boundaries
 
-The package minimum remains **OMP 15.7.6**. An optional feature can require a newer OMP without changing that baseline:
+The package minimum is **OMP 17.2.0**. The source review below compares historical MCP behavior in OMP 15.7.6 with OMP 18.12.6; it is not the supported version matrix.
 
-| Feature | OMP 15.7.6 | Source-reviewed OMP 18.12.6 |
+| Feature | Historical OMP 15.7.6 | Source-reviewed OMP 18.12.6 |
 | --- | --- | --- |
 | Client-provided MCP tools | Supported | Supported |
 | Stdio `env`, HTTP/SSE `headers`, including OMP's `!command` resolution | Forwarded; interpreted by OMP | Forwarded; interpreted by OMP |
@@ -91,7 +91,7 @@ This is a source-level finding for OMP 18.12.6, also checked against upstream `m
 
 ### Stored MCP OAuth reuse
 
-**OMP 18.12.6 is the first tagged release that connects the ACP MCP manager to the session's auth storage.** OMP 18.12.0 through 18.12.5 do not have that connection. The minimum supported OMP 15.7.6 therefore does not guarantee this optional feature.
+**OMP 18.12.6 is the first tagged release that connects the ACP MCP manager to the session's auth storage.** OMP 18.12.0 through 18.12.5 do not have that connection. The minimum supported OMP 17.2.0 does not provide this optional feature.
 
 Reuse requires all of the following:
 
@@ -114,7 +114,7 @@ export OMP_MCP_TIMEOUT_MS=120000
 
 OMP applies this to MCP requests across its servers, ahead of per-server values; `0` disables OMP's MCP timeout and the default is 30,000 ms. Putting the variable in a server's `env` config only changes that MCP child process's environment, not the OMP client's timeout.
 
-The provider's overall completion deadline still applies. Disabling or increasing OMP's MCP timeout does not extend that deadline. OMP 18.12.6 also has `OMP_MCP_STARTUP_TIMEOUT_MS`, which controls the initial discovery window rather than the request timeout; it is not available in the minimum 15.7.6 release. Restart a running gateway after changing its environment.
+The provider's overall completion deadline still applies. Disabling or increasing OMP's MCP timeout does not extend that deadline. OMP 18.12.6 also has `OMP_MCP_STARTUP_TIMEOUT_MS`, which controls the initial discovery window rather than the request timeout; do not rely on it across all supported versions. Restart a running gateway after changing its environment.
 
 ### Launch and transport checks
 

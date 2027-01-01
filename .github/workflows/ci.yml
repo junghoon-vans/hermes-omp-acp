@@ -77,7 +77,7 @@ jobs:
             python: "3.14"
             hermes_ref: bf0203a794a07aac3ff764972ab9087baa4e4f4e
             hermes_extra: acp
-            omp: "15.7.6"
+            omp: "17.2.0"
             upload_artifact: false
           - name: Latest Hermes / OMP
             python: "3.14"
