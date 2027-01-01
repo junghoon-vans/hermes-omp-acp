@@ -1,11 +1,15 @@
 import asyncio
+import json
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from acp import connect_to_agent
 from acp.connection import StreamDirection
+from acp.schema import TextContentBlock
 
-from hermes_omp_acp._session import ACPRuntime, _RequestContext, _SessionCallbacks
+from hermes_omp_acp._session import ACPRuntime, _PromptWriter, _RequestContext, _SessionCallbacks
 from hermes_omp_acp.errors import ACPCancelledError, ACPError
 
 
@@ -142,6 +146,58 @@ class ModelWireOrderTests(unittest.IsolatedAsyncioTestCase):
             await runtime._request(state, "session/set_config_option", select())
         self.assertIs(raised.exception.prompt_dispatched, False)
 
+    async def test_queued_sdk_prompt_is_never_written_after_switch(self):
+        self.select()
+        self.callbacks.wire_method = "session/prompt"
+        self.context.prompt_dispatched = None
+        draining = asyncio.Event()
+        release = asyncio.Event()
+        methods = []
+
+        def write(data):
+            methods.append(json.loads(data)["method"])
+
+        async def drain():
+            draining.set()
+            await release.wait()
+
+        async def stall():
+            await asyncio.Event().wait()
+
+        writer = _PromptWriter(SimpleNamespace(write=write, drain=drain), self.callbacks)
+        connection = connect_to_agent(self.callbacks, writer, asyncio.StreamReader())
+        self.context.connection = connection
+        runtime = ACPRuntime(command="unused", args=[])
+        state = SimpleNamespace(
+            callbacks=self.callbacks, request_context=self.context,
+            process=SimpleNamespace(wait=stall),
+            stdout=SimpleNamespace(failure=None, failure_ready=asyncio.Event()),
+        )
+        notification = asyncio.create_task(connection.cancel("fixture"))
+        try:
+            async with asyncio.timeout(2):
+                await draining.wait()
+                queued = asyncio.Event()
+
+                async def prompt():
+                    queued.set()
+                    return await connection.prompt(
+                        session_id="fixture", prompt=[TextContentBlock(type="text", text="hello")],
+                    )
+
+                request = asyncio.create_task(runtime._request(state, "session/prompt", prompt()))
+                await queued.wait()
+                self.callbacks.observe(update("replacement"))
+                release.set()
+                await notification
+                with self.assertRaisesRegex(ACPError, "before the prompt") as raised:
+                    await request
+            self.assertIs(raised.exception.prompt_dispatched, False)
+        finally:
+            release.set()
+            await connection.close()
+        self.assertEqual(methods, ["session/cancel"])
+
     async def test_caller_cancel_during_replacement_stop_is_preserved(self):
         self.select()
         stopping = asyncio.Event()
@@ -170,6 +226,53 @@ class ModelWireOrderTests(unittest.IsolatedAsyncioTestCase):
         task.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await task
+
+    async def test_deadline_during_replacement_stop_preserves_known_mismatch(self):
+        runtime = ACPRuntime(command="unused", args=[])
+        stopping = asyncio.Event()
+
+        async def stall():
+            await asyncio.Event().wait()
+
+        @asynccontextmanager
+        async def session(*, request_context):
+            callbacks = _SessionCallbacks(".", allow_file_requests=False, request_context=request_context)
+            callbacks.expected_model = "fixture/model"
+            callbacks.selection_accepted = True
+            request_context.session_id = "fixture"
+
+            async def prompt(**_):
+                request_context.prompt_dispatched = True
+                callbacks.observe(update("replacement"))
+                await stall()
+
+            async def cancel(_session_id):
+                stopping.set()
+                await stall()
+
+            request_context.connection = SimpleNamespace(prompt=prompt, cancel=cancel)
+            yield SimpleNamespace(
+                callbacks=callbacks, request_context=request_context,
+                process=SimpleNamespace(wait=stall),
+                stdout=SimpleNamespace(failure=None, failure_ready=asyncio.Event()),
+                connection=request_context.connection, session={"sessionId": "fixture"},
+            )
+
+        deadline = asyncio.timeout(None)
+        with (
+            patch.object(runtime, "_session", side_effect=session),
+            patch("hermes_omp_acp._session.asyncio.timeout", return_value=deadline),
+        ):
+            run = asyncio.create_task(runtime.run("hello", None, 30))
+            try:
+                await asyncio.wait_for(stopping.wait(), 2)
+                deadline.reschedule(asyncio.get_running_loop().time())
+                with self.assertRaisesRegex(ACPError, "switched to 'replacement'.*'fixture/model'"):
+                    await run
+            finally:
+                if not run.done():
+                    run.cancel()
+                    await asyncio.gather(run, return_exceptions=True)
 
     async def test_explicit_cancel_during_replacement_stop_keeps_cancel_handoff(self):
         self.select()

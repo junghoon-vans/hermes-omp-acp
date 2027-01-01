@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import asyncio.subprocess as aio_subprocess
+import json
 import os
 import shlex
 import tempfile
@@ -182,6 +183,37 @@ class _EOFReader(asyncio.StreamReader):
             raise failure from None
 
 
+class _PromptWriter(asyncio.StreamWriter):
+    """Check selected-model drift at the SDK sender's actual write boundary."""
+
+    def __init__(self, writer: asyncio.StreamWriter, callbacks: _SessionCallbacks) -> None:
+        self._writer = writer
+        self._callbacks = callbacks
+
+    def write(self, data: bytes | bytearray | memoryview) -> None:
+        callbacks = self._callbacks
+        context = callbacks.request_context
+        if callbacks.wire_method == "session/prompt" and context.prompt_dispatched is not True:
+            frame = data.tobytes() if isinstance(data, memoryview) else data
+            if json.loads(frame).get("method") == "session/prompt":
+                if callbacks.replacement_model is not None:
+                    # The latched event wakes _request, which rejects the turn.
+                    # Do not fail the SDK sender: it still owns connection cleanup.
+                    context.prompt_dispatched = False
+                    return
+                self._writer.write(data)
+                context.prompt_dispatched = True
+                return
+        self._writer.write(data)
+
+    async def drain(self) -> None:
+        await self._writer.drain()
+
+    def __del__(self, warnings: Any = None) -> None:
+        # The SDK transport owns the original writer and closes it.
+        pass
+
+
 @asynccontextmanager
 async def _spawn_agent_connection(
     callbacks: Any, command: str, *args: str,
@@ -193,7 +225,7 @@ async def _spawn_agent_connection(
         command, *args, env=env, cwd=cwd, **dict(transport_kwargs or {}),
     ) as (reader, writer, process):
         stdout = _EOFReader(reader)
-        connection = connect_to_agent(callbacks, writer, stdout, **kwargs)
+        connection = connect_to_agent(callbacks, _PromptWriter(writer, callbacks), stdout, **kwargs)
         try:
             yield connection, process, stdout
         finally:
@@ -541,6 +573,7 @@ class _RequestContext:
     prompt_task: asyncio.Task[Any] | None = None
     cancel_task: asyncio.Task[Any] | None = None
     cancel_requested: bool = False
+    mismatch_during_cancel: ACPError | None = None
 
 
 class _SessionCallbacks:
@@ -592,8 +625,6 @@ class _SessionCallbacks:
         # precede it. Replay those frames once the wire request id is known.
         if event.direction == StreamDirection.OUTGOING and event.message.get("method") == self.wire_method:
             self.wire_id = event.message.get("id")
-            if self.wire_method == "session/prompt":
-                self.request_context.prompt_dispatched = True
             pending, self.wire_pending = self.wire_pending, []
             for message in pending:
                 self._observe_incoming(message)
@@ -643,6 +674,16 @@ class _SessionCallbacks:
         if current is not None and current != self.expected_model:
             self.replacement_model = str(current)
             self.model_replaced.set()
+
+    def model_switch_error(self, method: str, timing: str) -> ACPError:
+        return ACPError(
+            f"OMP ACP switched to {self.replacement_model!r} instead of requested model "
+            f"{self.expected_model!r} {timing}.",
+            phase="model_selection",
+            method=method,
+            prompt_dispatched=self.request_context.prompt_dispatched,
+            failure_kind="deterministic",
+        )
 
     async def session_update(self, session_id: str, update: Any, **kwargs: Any) -> None:
         # The synchronous stream observer has already consumed this update.
@@ -884,14 +925,7 @@ class ACPRuntime:
                     context.prompt_dispatched = False
                 raise state.stdout.failure
             if method == "session/prompt" and state.callbacks.replacement_model is not None:
-                raise ACPError(
-                    f"OMP ACP switched to {state.callbacks.replacement_model!r} instead of requested model "
-                    f"{state.callbacks.expected_model!r} before the prompt.",
-                    phase="model_selection",
-                    method=method,
-                    prompt_dispatched=False,
-                    failure_kind="deterministic",
-                )
+                raise state.callbacks.model_switch_error(method, "before the prompt")
             if method == "session/prompt":
                 context.prompt_dispatched = None
             return await awaitable
@@ -909,9 +943,10 @@ class ACPRuntime:
                 return_when=asyncio.FIRST_COMPLETED,
             )
             if state.callbacks.replacement_model is not None and not context.cancel_requested:
-                if method == "session/prompt" and context.prompt_dispatched is not False and not response_task.done():
+                if method == "session/prompt" and context.prompt_dispatched is True and not response_task.done():
                     # Stop the replacement model before it does more work.
                     stopping_replacement = True
+                    context.mismatch_during_cancel = state.callbacks.model_switch_error(method, "during the prompt")
                     await self._notify_prompt_cancel(context)
                 if context.cancel_requested:
                     raise ACPCancelledError(
@@ -922,17 +957,12 @@ class ACPRuntime:
                     )
                 timing = (
                     "before the prompt"
-                    if method != "session/prompt" or context.prompt_dispatched is False
+                    if method != "session/prompt" or context.prompt_dispatched is not True
                     else "during the prompt"
                 )
-                raise ACPError(
-                    f"OMP ACP switched to {state.callbacks.replacement_model!r} instead of requested model "
-                    f"{state.callbacks.expected_model!r} {timing}.",
-                    phase="model_selection",
-                    method=method,
-                    prompt_dispatched=context.prompt_dispatched,
-                    failure_kind="deterministic",
-                )
+                if timing == "before the prompt":
+                    context.prompt_dispatched = False
+                raise state.callbacks.model_switch_error(method, timing)
             # The SDK resolves a preceding wire response before it reads EOF.
             # Prefer that result even when the EOF/exit waiter settles together.
             if response_task.done():
@@ -1268,6 +1298,8 @@ class ACPRuntime:
                     prompt_dispatched=request_context.prompt_dispatched,
                     cause=exc,
                 )
+            elif request_context.mismatch_during_cancel is not None:
+                failure = request_context.mismatch_during_cancel
             else:
                 failure_kind = (
                     "outcome_unknown"
