@@ -11,11 +11,7 @@ from agent.acp_openai_bridge import (
     extract_tool_calls_from_text,
     render_tool_bridge_sections,
 )
-from agent.redact import (
-    SECRET_HEADER_NAME_LIST,
-    is_secret_field_name,
-    redact_sensitive_text,
-)
+from agent.redact import is_secret_field_name, redact_registered_vault_values, redact_sensitive_text
 
 from .errors import ACPCancelledError, ACPError
 
@@ -80,7 +76,10 @@ def _history_json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e")
 
 
-_CREDENTIAL_HEADERS = frozenset(("authorization", "proxy-authorization", *SECRET_HEADER_NAME_LIST))
+_CREDENTIAL_HEADERS = frozenset((
+    "authorization", "proxy-authorization", "api-key", "apikey", "x-api-key",
+    "x-goog-api-key", "x-api-token", "x-auth-token", "x-access-token",
+))
 
 
 class _HistoryNumber(str):
@@ -120,6 +119,10 @@ def _redact_decoded_values(value: Any) -> Any:
             except ValueError:
                 pass
             else:
+                # A registered credential may be the whole serialized document,
+                # not an individual value. Don't risk a partial JSON replacement.
+                if redact_registered_vault_values(value) != value:
+                    return "***"
                 scrubbed = _redact_decoded_values(decoded)
                 # Dropped duplicate fields have not been scrubbed, even when
                 # the retained values match the parsed object.
@@ -131,10 +134,8 @@ def _redact_decoded_values(value: Any) -> Any:
         result = {}
         for key, item in value.items():
             safe_key = _redact_decoded_values(key)
-            if isinstance(key, str) and isinstance(item, str) and not isinstance(item, _HistoryNumber) and (
-                key.casefold() in _CREDENTIAL_HEADERS or is_secret_field_name(key)
-            ):
-                result[safe_key] = "***" if item else item
+            if isinstance(key, str) and (key.casefold() in _CREDENTIAL_HEADERS or is_secret_field_name(key)):
+                result[safe_key] = item if item is None or item == "" else "***"
             else:
                 result[safe_key] = _redact_decoded_values(item)
         return result

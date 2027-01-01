@@ -113,11 +113,13 @@ class TranscriptTests(unittest.TestCase):
         nested = {
             "headers": {
                 "Authorization": basic,
-                "Proxy-Authorization": "Custom opaque-credential",
+                "Proxy-Authorization": ["Basic YW5vdGhlci10ZXN0LXZhbHVl"],
                 "x-api-key": 'opaque"header\\secret',
                 "Accept": "application/json",
             },
             "password": password,
+            "refresh_token": {"opaque": ["fixture-private-data"]},
+            "user_password": None,
             "mode": "local",
             "password_policy": "visible",
             "body": unchanged,
@@ -138,6 +140,8 @@ class TranscriptTests(unittest.TestCase):
                 self.assertEqual(decoded["headers"]["x-api-key"], "***")
                 self.assertEqual(decoded["headers"]["Accept"], "application/json")
                 self.assertEqual(decoded["password"], "***")
+                self.assertEqual(decoded["refresh_token"], "***")
+                self.assertIsNone(decoded["user_password"])
                 self.assertEqual(decoded["mode"], "local")
                 self.assertEqual(decoded["password_policy"], "visible")
                 self.assertEqual(decoded["body"], unchanged)
@@ -152,6 +156,19 @@ class TranscriptTests(unittest.TestCase):
         [(safe_key, value)] = decoded.items()
         self.assertEqual(json.loads(safe_key), {"Authorization": "***"})
         self.assertEqual(value, "visible")
+
+    def test_registered_json_document_is_masked_before_decoding_its_members(self):
+        document = '{"account":"synthetic","value":"structured-fixture"}'
+        self.addCleanup(clear_vault_redaction_values)
+        register_vault_redaction_value(document)
+        prompt = format_messages_as_prompt([
+            {"role": "assistant", "tool_calls": [_call(
+                "id", "lookup", json.dumps({"document": document, "path": "visible.txt"}),
+            )]},
+        ])
+        encoded = prompt.split("arguments=", 1)[1].splitlines()[0]
+        decoded = json.loads(json.loads(json.loads(encoded)))
+        self.assertEqual(decoded, {"document": "***", "path": "visible.txt"})
 
     def test_escaped_vault_values_are_omitted_from_decoded_history(self):
         fixture = 'opaque"credential\\for-testing'
