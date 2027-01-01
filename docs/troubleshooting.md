@@ -30,7 +30,7 @@ Only a classified transient transport failure known to precede prompt dispatch i
 
 Timeouts use Hermes's `timeout` classification; a disconnected agent with an unknown outcome is not a malformed request. Only invalid ACP request/parameter errors use `format_error`. Terminal failures remain non-retryable with fallback disabled, independently of the displayed cause.
 
-The provider supplies actionable guidance through `error_context.display_message`. Showing it requires a Hermes build that honors this field for terminal provider errors. Stock Hermes 0.21.4 and 0.22.5 remain runtime-compatible but use their generic rejection copy until that renderer change is applied. Starting a new session or switching models does not establish that an earlier task performed no work.
+The provider supplies actionable guidance through `error_context.display_message`. Showing it requires a Hermes build that honors this field for terminal provider errors. Stock Hermes 0.22.5 uses a generic rejection message. Starting a new session or switching models does not establish that an earlier task performed no work.
 
 Stderr is continuously drained, but diagnostic capture has a fixed 8192-byte budget for the whole subprocess output, including incomplete lines. Only a complete block within that budget is surfaced, after forced Hermes secret redaction even when ordinary redaction is disabled. Oversized or incomplete blocks are omitted entirely, not suffix-trimmed: trimming could remove a credential's prefix or multiline context. Redaction failures also omit the block. This deliberately sacrifices verbose stderr rather than exposing fragments; arbitrary unrecognized secrets are not guaranteed to match Hermes's redaction patterns. Exit status remains in process-exit messages even when stderr is available.
 
@@ -70,7 +70,7 @@ A warning such as `ACP cannot represent fields; dropping: instructions.` means t
 
 ## MCP OAuth works in OMP but not through Hermes
 
-1. Check the OMP executable/version used by the Hermes process, not just your shell. Stored URL-keyed OAuth reuse through ACP requires **OMP 18.12.6 or later**; the package minimum of 15.7.6 covers MCP tool forwarding, not this optional feature.
+1. Check the OMP executable/version used by the Hermes process, not just your shell. Stored URL-keyed OAuth reuse through ACP requires **OMP 18.12.6 or later**; the package minimum of 17.2.0 covers MCP tool forwarding, not this optional feature.
 2. Confirm the OMP profile and agent/auth storage visible to that process match the one you authorized. A named Hermes profile does not automatically select the same-named OMP profile.
 3. Confirm the forwarded server URL matches the stored credential's URL. Authorize or reauthorize through OMP's normal workflow under that OMP profile, for example with `/mcp reauth <server>` in OMP.
 4. Check whether the server definition includes an `Authorization` header, regardless of case. An explicit header disables URL-keyed OAuth fallback; if it uses `!command`, diagnose that command's result and service environment rather than expecting stored OAuth to replace it.

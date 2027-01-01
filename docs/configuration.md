@@ -41,9 +41,9 @@ install the optional companion's Python entry point.
 
 ### Compatibility
 
-The minimum is Hermes 0.21.4 ([`v2026.9.21`](https://github.com/NousResearch/hermes-agent/releases/tag/v2026.9.21))
-with OMP 15.7.6. Use Python 3.11–3.13 for Hermes 0.21.4 and Python 3.14 for
-Hermes 0.22.x. OMP must have a configured model and be available to the process
+See [Requirements](../README.md#requirements) for the minimum versions of Hermes
+and OMP. Use the Python interpreter supplied or supported by your Hermes
+installation. OMP must have a configured model and be available to the process
 launching Hermes, including a gateway service.
 
 The provider declares `agent-client-protocol>=0.9.0,<0.10.0`; official Hermes's
@@ -164,7 +164,7 @@ Only this global file is read: project files and other tools' MCP configurations
 
 ### Compatibility
 
-**MCP tool forwarding requires OMP 15.7.6; reuse of stored MCP OAuth credentials requires OMP 18.12.6 or later.** The package minimum remains 15.7.6. OAuth reuse also requires a matching OMP profile and server URL, accessible stored credentials, and no explicit `Authorization` header. It does not forward custom `auth`/`oauth` objects or perform a new login.
+The supported OMP minimum of 17.2.0 includes MCP tool forwarding. **Reuse of stored MCP OAuth credentials still requires OMP 18.12.6 or later.** OAuth reuse also requires a matching OMP profile and server URL, accessible stored credentials, and no explicit `Authorization` header. It does not forward custom `auth`/`oauth` objects or perform a new login.
 
 This is not a full-fidelity export of OMP settings: server-specific timeouts, working directories, and other OMP-only fields are omitted with warnings. In the source-reviewed OMP 18.12.6 ACP path, server-provided instructions are not wired into the model prompt; omitting `instructions: false` does **not** imply they are enabled. See [MCP compatibility limits](limitations.md#mcp-configuration-compatibility) for the field/version matrix, OAuth conditions, and global timeout alternative. For missing tools or authentication failures, see [MCP troubleshooting](troubleshooting.md#mcp-tools-missing).
 
