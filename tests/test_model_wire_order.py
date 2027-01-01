@@ -9,7 +9,7 @@ from acp import connect_to_agent
 from acp.connection import StreamDirection
 from acp.schema import TextContentBlock
 
-from hermes_omp_acp._session import ACPRuntime, _PromptWriter, _RequestContext, _SessionCallbacks
+from hermes_omp_acp._session import ACPRuntime, _RequestContext, _SessionCallbacks, _SessionWriter
 from hermes_omp_acp.errors import ACPCancelledError, ACPError
 
 
@@ -34,7 +34,8 @@ class ModelWireOrderTests(unittest.IsolatedAsyncioTestCase):
         self.callbacks.wire_method = "session/set_config_option"
 
     def outgoing(self, method, request_id):
-        self.callbacks.observe(frame(StreamDirection.OUTGOING, method=method, id=request_id))
+        writer = _SessionWriter(SimpleNamespace(write=lambda _: None), self.callbacks)
+        writer.write(json.dumps({"method": method, "id": request_id}).encode())
 
     def reply(self, request_id, **payload):
         self.callbacks.observe(frame(StreamDirection.INCOMING, id=request_id, **payload))
@@ -55,11 +56,13 @@ class ModelWireOrderTests(unittest.IsolatedAsyncioTestCase):
         self.callbacks.observe(update("replacement"))
         self.assertIn("'replacement'", str(self.context.model_mismatch))
 
-    def test_early_selection_frames_are_replayed_after_outgoing_observation(self):
+    def test_selection_frames_before_the_request_write_are_ignored(self):
+        self.reply(1, result={})
         self.callbacks.observe(update("old"))
+        self.outgoing("session/set_config_option", 1)
+        self.assertIsNone(self.context.model_mismatch)
         self.reply(1, result={})
         self.callbacks.observe(update("replacement"))
-        self.outgoing("session/set_config_option", 1)
         self.assertIn("'replacement'", str(self.context.model_mismatch))
 
     def test_error_reply_does_not_enable_tracking(self):
@@ -87,14 +90,13 @@ class ModelWireOrderTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.assertIsNone(self.context.model_mismatch)
 
-    def test_prompt_reply_before_outgoing_observation_keeps_wire_order(self):
+    def test_prompt_reply_before_drain_keeps_wire_order(self):
         self.select()
         self.callbacks.wire_method = "session/prompt"
         self.callbacks.wire_id = None
-        self.context.prompt_dispatched = True
+        self.outgoing("session/prompt", 2)
         self.reply(2, result={})
         self.callbacks.observe(update("replacement"))
-        self.outgoing("session/prompt", 2)
         self.assertIsNone(self.context.model_mismatch)
 
     async def test_switch_between_scheduling_and_dispatch_never_sends_prompt(self):
@@ -168,7 +170,7 @@ class ModelWireOrderTests(unittest.IsolatedAsyncioTestCase):
         async def stall():
             await asyncio.Event().wait()
 
-        writer = _PromptWriter(SimpleNamespace(write=write, drain=drain), self.callbacks)
+        writer = _SessionWriter(SimpleNamespace(write=write, drain=drain), self.callbacks)
         connection = connect_to_agent(self.callbacks, writer, asyncio.StreamReader())
         self.context.connection = connection
         runtime = ACPRuntime(command="unused", args=[])
@@ -244,12 +246,16 @@ class ModelWireOrderTests(unittest.IsolatedAsyncioTestCase):
     async def test_deadline_during_successful_selection_cleanup_preserves_later_switch(self):
         await self._assert_deadline_preserves_mismatch("selection-cleanup")
 
+    async def test_deadline_while_selection_write_drains_preserves_later_switch(self):
+        await self._assert_deadline_preserves_mismatch("selection-drain")
+
     async def _assert_deadline_preserves_mismatch(self, phase):
         runtime = ACPRuntime(command="unused", args=[])
         stopping = asyncio.Event()
         deadline = asyncio.timeout(None)
         gather = asyncio.gather
         active_callbacks = None
+        selecting = phase in ("selection-cleanup", "selection-drain")
 
         async def stall():
             await asyncio.Event().wait()
@@ -271,7 +277,7 @@ class ModelWireOrderTests(unittest.IsolatedAsyncioTestCase):
             callbacks = _SessionCallbacks(".", allow_file_requests=False, request_context=request_context)
             active_callbacks = callbacks
             callbacks.expected_model = "fixture/model"
-            callbacks.selection_accepted = phase != "selection-cleanup"
+            callbacks.selection_accepted = not selecting
             request_context.session_id = "fixture"
 
             async def prompt(**_):
@@ -287,9 +293,18 @@ class ModelWireOrderTests(unittest.IsolatedAsyncioTestCase):
                 if phase == "peer-stop":
                     await stall()
 
-            async def set_model(**_):
-                callbacks.observe(frame(StreamDirection.OUTGOING, method="session/set_model", id=1))
+            async def drain():
                 callbacks.observe(frame(StreamDirection.INCOMING, id=1, result={}))
+                if phase == "selection-drain":
+                    deadline.reschedule(asyncio.get_running_loop().time())
+                    callbacks.observe(update("replacement"))
+                    stopping.set()
+                    await stall()
+
+            async def set_model(**_):
+                writer = _SessionWriter(SimpleNamespace(write=lambda _: None, drain=drain), callbacks)
+                writer.write(b'{"method":"session/set_model","id":1}')
+                await writer.drain()
                 return {}
 
             request_context.connection = SimpleNamespace(
@@ -307,11 +322,11 @@ class ModelWireOrderTests(unittest.IsolatedAsyncioTestCase):
             patch("hermes_omp_acp._session.asyncio.timeout", return_value=deadline),
             patch("hermes_omp_acp._session.asyncio.gather", side_effect=cleanup),
         ):
-            model = "fixture/model" if phase == "selection-cleanup" else None
+            model = "fixture/model" if selecting else None
             run = asyncio.create_task(runtime.run("hello", model, 30))
             try:
                 await asyncio.wait_for(stopping.wait(), 2)
-                if phase == "before-waiter":
+                if phase in ("before-waiter", "selection-drain"):
                     self.assertTrue(deadline.expired())
                 else:
                     deadline.reschedule(asyncio.get_running_loop().time())

@@ -183,8 +183,8 @@ class _EOFReader(asyncio.StreamReader):
             raise failure from None
 
 
-class _PromptWriter(asyncio.StreamWriter):
-    """Check selected-model drift at the SDK sender's actual write boundary."""
+class _SessionWriter(asyncio.StreamWriter):
+    """Correlate model RPCs at the SDK sender's actual write boundary."""
 
     def __init__(self, writer: asyncio.StreamWriter, callbacks: _SessionCallbacks) -> None:
         self._writer = writer
@@ -193,16 +193,18 @@ class _PromptWriter(asyncio.StreamWriter):
     def write(self, data: bytes | bytearray | memoryview) -> None:
         callbacks = self._callbacks
         context = callbacks.request_context
-        if callbacks.wire_method == "session/prompt" and context.prompt_dispatched is not True:
-            frame = data.tobytes() if isinstance(data, memoryview) else data
-            if json.loads(frame).get("method") == "session/prompt":
-                if context.model_mismatch is not None:
-                    # The latched event wakes _request, which rejects the turn.
-                    # Do not fail the SDK sender: it still owns connection cleanup.
+        if callbacks.wire_method is not None and callbacks.wire_id is None:
+            frame = json.loads(data.tobytes() if isinstance(data, memoryview) else data)
+            method = frame.get("method")
+            if method == callbacks.wire_method and "id" in frame:
+                if method == "session/prompt" and context.model_mismatch is not None:
+                    # The latched event wakes _request. Leave the SDK sender alive for cleanup.
                     context.prompt_dispatched = False
                     return
                 self._writer.write(data)
-                context.prompt_dispatched = True
+                callbacks.wire_id = frame["id"]
+                if method == "session/prompt":
+                    context.prompt_dispatched = True
                 return
         self._writer.write(data)
 
@@ -225,7 +227,7 @@ async def _spawn_agent_connection(
         command, *args, env=env, cwd=cwd, **dict(transport_kwargs or {}),
     ) as (reader, writer, process):
         stdout = _EOFReader(reader)
-        connection = connect_to_agent(callbacks, _PromptWriter(writer, callbacks), stdout, **kwargs)
+        connection = connect_to_agent(callbacks, _SessionWriter(writer, callbacks), stdout, **kwargs)
         try:
             yield connection, process, stdout
         finally:
@@ -593,7 +595,6 @@ class _SessionCallbacks:
         self.model_replaced = asyncio.Event()
         self.wire_method: str | None = None
         self.wire_id: int | str | None = None
-        self.wire_pending: list[Mapping[str, Any]] = []
         self.selection_accepted = False
         self.model_tracking_done = False
         self.initializing = True
@@ -620,26 +621,9 @@ class _SessionCallbacks:
                     or event.message["id"] == self.initialize_request_id
                 ):
                     self.initialize_response = event.message
-        # The outgoing observer runs after drain, so an incoming frame can
-        # precede it. Replay those frames once the wire request id is known.
-        if event.direction == StreamDirection.OUTGOING and event.message.get("method") == self.wire_method:
-            self.wire_id = event.message.get("id")
-            pending, self.wire_pending = self.wire_pending, []
-            for message in pending:
-                self._observe_incoming(message)
-            return
         if event.direction != StreamDirection.INCOMING:
             return
-        if self.wire_method is not None and self.wire_id is None:
-            if self.wire_method != "session/prompt" or (
-                self.request_context.prompt_dispatched is True
-                and (self.wire_pending or "method" not in event.message)
-            ):
-                self.wire_pending.append(event.message)
-                return
-        self._observe_incoming(event.message)
-
-    def _observe_incoming(self, message: Mapping[str, Any]) -> None:
+        message = event.message
         if "method" not in message and message.get("id") == self.wire_id and self.wire_id is not None:
             if self.wire_method in ("session/set_config_option", "session/set_model") and "result" in message:
                 self.selection_accepted = True
@@ -915,7 +899,6 @@ class ACPRuntime:
         if method in ("session/set_config_option", "session/set_model", "session/prompt"):
             state.callbacks.wire_method = method
             state.callbacks.wire_id = None
-            state.callbacks.wire_pending = []
         if method == "session/prompt":
             context.prompt_dispatched = False
 
