@@ -17,9 +17,17 @@ permissions:
 
 jobs:
   pm-git-install:
-    name: Hermes 0.22.5 PM Git install / Python 3.14
+    name: ${{ matrix.name }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Hermes 0.22.5 PM Git install / Python 3.14
+            hermes_ref: bf0203a794a07aac3ff764972ab9087baa4e4f4e
+          - name: Latest Hermes PM Git install / Python 3.14
+            hermes_ref: latest
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -27,10 +35,25 @@ jobs:
       - uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: "3.14"
+      - &resolve-hermes
+        name: Resolve the official Hermes revision
+        id: hermes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HERMES_REF: ${{ matrix.hermes_ref }}
+        run: |
+          if [ "$HERMES_REF" = latest ]; then
+            ref=$(gh api repos/NousResearch/hermes-agent/releases/latest --jq '.tag_name')
+          else
+            ref="$HERMES_REF"
+          fi
+          sha=$(gh api "repos/NousResearch/hermes-agent/commits/$ref" --jq '.sha')
+          echo "ref=$sha" >> "$GITHUB_OUTPUT"
+          echo "Hermes ref: $ref ($sha)"
       - uses: actions/checkout@v7.0.1
         with:
           repository: NousResearch/hermes-agent
-          ref: bf0203a794a07aac3ff764972ab9087baa4e4f4e
+          ref: ${{ steps.hermes.outputs.ref }}
           path: .hermes-upstream
       - name: Admit and enable the exact Git revision through official PM
         env:
@@ -79,20 +102,7 @@ jobs:
         run: |
           uv build --out-dir dist
           uvx --from twine twine check --strict dist/*
-      - name: Resolve the official Hermes revision
-        id: hermes
-        env:
-          GH_TOKEN: ${{ github.token }}
-          HERMES_REF: ${{ matrix.hermes_ref }}
-        run: |
-          if [ "$HERMES_REF" = latest ]; then
-            ref=$(gh api repos/NousResearch/hermes-agent/releases/latest --jq '.tag_name')
-          else
-            ref="$HERMES_REF"
-          fi
-          sha=$(gh api "repos/NousResearch/hermes-agent/commits/$ref" --jq '.sha')
-          echo "ref=$sha" >> "$GITHUB_OUTPUT"
-          echo "Hermes ref: $ref ($sha)"
+      - *resolve-hermes
       - uses: actions/checkout@v7.0.1
         with:
           repository: NousResearch/hermes-agent
