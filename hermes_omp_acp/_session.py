@@ -196,7 +196,7 @@ class _PromptWriter(asyncio.StreamWriter):
         if callbacks.wire_method == "session/prompt" and context.prompt_dispatched is not True:
             frame = data.tobytes() if isinstance(data, memoryview) else data
             if json.loads(frame).get("method") == "session/prompt":
-                if callbacks.replacement_model is not None:
+                if context.model_mismatch is not None:
                     # The latched event wakes _request, which rejects the turn.
                     # Do not fail the SDK sender: it still owns connection cleanup.
                     context.prompt_dispatched = False
@@ -590,7 +590,6 @@ class _SessionCallbacks:
         self.text_parts: list[str] = []
         self.reasoning_parts: list[str] = []
         self.expected_model: str | None = None
-        self.replacement_model: str | None = None
         self.model_replaced = asyncio.Event()
         self.wire_method: str | None = None
         self.wire_id: int | str | None = None
@@ -669,25 +668,24 @@ class _SessionCallbacks:
 
     def _check_model(self, update: Mapping[str, Any]) -> None:
         """Latch the first switch away from the selected model, even if OMP reverts it."""
+        context = self.request_context
         if (not self.selection_accepted or self.model_tracking_done
-                or self.expected_model is None or self.replacement_model is not None):
+                or self.expected_model is None or context.model_mismatch is not None):
             return
         current = (_model_config_option(update) or {}).get("currentValue")
-        if current is not None and current != self.expected_model:
-            self.replacement_model = str(current)
-            self.model_replaced.set()
-
-    def model_switch_error(self, method: str, timing: str) -> ACPError:
-        error = ACPError(
-            f"OMP ACP switched to {self.replacement_model!r} instead of requested model "
+        if current is None or current == self.expected_model:
+            return
+        dispatched = context.prompt_dispatched is True
+        timing = "during the prompt" if dispatched else "before the prompt"
+        context.model_mismatch = ACPError(
+            f"OMP ACP switched to {str(current)!r} instead of requested model "
             f"{self.expected_model!r} {timing}.",
             phase="model_selection",
-            method=method,
-            prompt_dispatched=self.request_context.prompt_dispatched,
+            method=self.wire_method,
+            prompt_dispatched=dispatched,
             failure_kind="deterministic",
         )
-        self.request_context.model_mismatch = error
-        return error
+        self.model_replaced.set()
 
     async def session_update(self, session_id: str, update: Any, **kwargs: Any) -> None:
         # The synchronous stream observer has already consumed this update.
@@ -928,8 +926,8 @@ class ACPRuntime:
                 if method == "session/prompt":
                     context.prompt_dispatched = False
                 raise state.stdout.failure
-            if method == "session/prompt" and state.callbacks.replacement_model is not None:
-                raise state.callbacks.model_switch_error(method, "before the prompt")
+            if method == "session/prompt" and context.model_mismatch is not None:
+                raise context.model_mismatch
             if method == "session/prompt":
                 context.prompt_dispatched = None
             return await awaitable
@@ -946,7 +944,7 @@ class ACPRuntime:
                 (response_task, exit_task, read_failure_task, model_replaced_task),
                 return_when=asyncio.FIRST_COMPLETED,
             )
-            if state.callbacks.replacement_model is not None and not context.cancel_requested:
+            if (mismatch := context.model_mismatch) is not None and not context.cancel_requested:
                 if method == "session/prompt" and context.prompt_dispatched is True and not response_task.done():
                     # Stop the replacement model before it does more work.
                     stopping_replacement = True
@@ -958,14 +956,7 @@ class ACPRuntime:
                         method=method,
                         prompt_dispatched=context.prompt_dispatched,
                     )
-                timing = (
-                    "before the prompt"
-                    if method != "session/prompt" or context.prompt_dispatched is not True
-                    else "during the prompt"
-                )
-                if timing == "before the prompt":
-                    context.prompt_dispatched = False
-                raise state.callbacks.model_switch_error(method, timing)
+                raise mismatch
             # The SDK resolves a preceding wire response before it reads EOF.
             # Prefer that result even when the EOF/exit waiter settles together.
             if response_task.done():
@@ -983,14 +974,9 @@ class ACPRuntime:
             await _wait_for_stderr(state.stderr_task)
             raise _process_exit_error(state.process, state.stderr_tail)
         except asyncio.CancelledError as exc:
-            if state.callbacks.replacement_model is not None and not context.cancel_requested:
-                dispatched = method == "session/prompt" and context.prompt_dispatched is True
-                context.prompt_dispatched = dispatched
-                timing = "during the prompt" if dispatched else "before the prompt"
-                state.callbacks.model_switch_error(method, timing)
             if (method == "session/prompt" and not context.cancel_requested
                     and not stopping_replacement and not response_task.done()
-                    and (context.model_mismatch is None or context.prompt_dispatched)):
+                    and (context.model_mismatch is None or context.model_mismatch.prompt_dispatched)):
                 # Native task cancellation and the request deadline are local
                 # to this session. Notify its peer before abandoning the turn,
                 # without changing the caller's cancellation/timeout exception.

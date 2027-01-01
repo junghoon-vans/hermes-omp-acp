@@ -48,25 +48,25 @@ class ModelWireOrderTests(unittest.IsolatedAsyncioTestCase):
         self.callbacks.observe(update("old"))
         self.reply(99, result={})
         self.callbacks.observe(update("old"))
-        self.assertIsNone(self.callbacks.replacement_model)
+        self.assertIsNone(self.context.model_mismatch)
         self.reply(1, result={})
         self.callbacks.observe(update("other-session", "other"))
-        self.assertIsNone(self.callbacks.replacement_model)
+        self.assertIsNone(self.context.model_mismatch)
         self.callbacks.observe(update("replacement"))
-        self.assertEqual(self.callbacks.replacement_model, "replacement")
+        self.assertIn("'replacement'", str(self.context.model_mismatch))
 
     def test_early_selection_frames_are_replayed_after_outgoing_observation(self):
         self.callbacks.observe(update("old"))
         self.reply(1, result={})
         self.callbacks.observe(update("replacement"))
         self.outgoing("session/set_config_option", 1)
-        self.assertEqual(self.callbacks.replacement_model, "replacement")
+        self.assertIn("'replacement'", str(self.context.model_mismatch))
 
     def test_error_reply_does_not_enable_tracking(self):
         self.outgoing("session/set_config_option", 1)
         self.reply(1, error={"code": -1})
         self.callbacks.observe(update("replacement"))
-        self.assertIsNone(self.callbacks.replacement_model)
+        self.assertIsNone(self.context.model_mismatch)
 
     def test_terminal_prompt_reply_cuts_off_only_subsequent_updates(self):
         for before in (True, False):
@@ -82,7 +82,10 @@ class ModelWireOrderTests(unittest.IsolatedAsyncioTestCase):
                 self.reply(2, result={})
                 if not before:
                     self.callbacks.observe(update("replacement"))
-                self.assertEqual(self.callbacks.replacement_model, "replacement" if before else None)
+                if before:
+                    self.assertIn("'replacement'", str(self.context.model_mismatch))
+                else:
+                    self.assertIsNone(self.context.model_mismatch)
 
     def test_prompt_reply_before_outgoing_observation_keeps_wire_order(self):
         self.select()
@@ -92,7 +95,7 @@ class ModelWireOrderTests(unittest.IsolatedAsyncioTestCase):
         self.reply(2, result={})
         self.callbacks.observe(update("replacement"))
         self.outgoing("session/prompt", 2)
-        self.assertIsNone(self.callbacks.replacement_model)
+        self.assertIsNone(self.context.model_mismatch)
 
     async def test_switch_between_scheduling_and_dispatch_never_sends_prompt(self):
         self.select()
@@ -238,17 +241,23 @@ class ModelWireOrderTests(unittest.IsolatedAsyncioTestCase):
     async def test_deadline_during_request_cleanup_preserves_latched_mismatch(self):
         await self._assert_deadline_preserves_mismatch("cleanup")
 
+    async def test_deadline_during_successful_selection_cleanup_preserves_later_switch(self):
+        await self._assert_deadline_preserves_mismatch("selection-cleanup")
+
     async def _assert_deadline_preserves_mismatch(self, phase):
         runtime = ACPRuntime(command="unused", args=[])
         stopping = asyncio.Event()
         deadline = asyncio.timeout(None)
         gather = asyncio.gather
+        active_callbacks = None
 
         async def stall():
             await asyncio.Event().wait()
 
         async def cleanup(*tasks, **kwargs):
-            if phase == "cleanup":
+            if phase in ("cleanup", "selection-cleanup"):
+                if phase == "selection-cleanup":
+                    active_callbacks.observe(update("replacement"))
                 stopping.set()
                 try:
                     await stall()
@@ -258,9 +267,11 @@ class ModelWireOrderTests(unittest.IsolatedAsyncioTestCase):
 
         @asynccontextmanager
         async def session(*, request_context):
+            nonlocal active_callbacks
             callbacks = _SessionCallbacks(".", allow_file_requests=False, request_context=request_context)
+            active_callbacks = callbacks
             callbacks.expected_model = "fixture/model"
-            callbacks.selection_accepted = True
+            callbacks.selection_accepted = phase != "selection-cleanup"
             request_context.session_id = "fixture"
 
             async def prompt(**_):
@@ -276,7 +287,14 @@ class ModelWireOrderTests(unittest.IsolatedAsyncioTestCase):
                 if phase == "peer-stop":
                     await stall()
 
-            request_context.connection = SimpleNamespace(prompt=prompt, cancel=cancel)
+            async def set_model(**_):
+                callbacks.observe(frame(StreamDirection.OUTGOING, method="session/set_model", id=1))
+                callbacks.observe(frame(StreamDirection.INCOMING, id=1, result={}))
+                return {}
+
+            request_context.connection = SimpleNamespace(
+                prompt=prompt, cancel=cancel, set_session_model=set_model,
+            )
             yield SimpleNamespace(
                 callbacks=callbacks, request_context=request_context,
                 process=SimpleNamespace(wait=stall),
@@ -289,7 +307,8 @@ class ModelWireOrderTests(unittest.IsolatedAsyncioTestCase):
             patch("hermes_omp_acp._session.asyncio.timeout", return_value=deadline),
             patch("hermes_omp_acp._session.asyncio.gather", side_effect=cleanup),
         ):
-            run = asyncio.create_task(runtime.run("hello", None, 30))
+            model = "fixture/model" if phase == "selection-cleanup" else None
+            run = asyncio.create_task(runtime.run("hello", model, 30))
             try:
                 await asyncio.wait_for(stopping.wait(), 2)
                 if phase == "before-waiter":
