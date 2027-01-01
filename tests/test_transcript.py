@@ -1,5 +1,6 @@
 """Conversation history sent to a fresh ACP session."""
 
+from decimal import Decimal
 import json
 import unittest
 from unittest.mock import patch
@@ -148,6 +149,18 @@ class TranscriptTests(unittest.TestCase):
         encoded = prompt.split("arguments=", 1)[1].splitlines()[0]
         decoded = json.loads(json.loads(json.loads(encoded)))
         self.assertEqual(json.loads(decoded["body"], object_pairs_hook=list), [("value", "visible")])
+
+    def test_historical_json_numbers_keep_precision_and_type(self):
+        amount = "0.123456789012345678"
+        nested = f'{{"amount":{amount}}}'
+        arguments = f'{{"amount":{amount},"body":{json.dumps(nested)}}}'
+        prompt = format_messages_as_prompt([
+            {"role": "assistant", "tool_calls": [_call("id", "lookup", arguments)]},
+        ])
+        encoded = prompt.split("arguments=", 1)[1].splitlines()[0]
+        decoded = json.loads(json.loads(json.loads(encoded)), parse_float=Decimal)
+        self.assertEqual(decoded["amount"], Decimal(amount))
+        self.assertEqual(json.loads(decoded["body"], parse_float=Decimal)["amount"], Decimal(amount))
 
     def test_malformed_history_container_keeps_message_and_latest_request(self):
         prompt = format_messages_as_prompt([

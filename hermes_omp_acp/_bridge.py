@@ -76,18 +76,36 @@ def _history_json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e")
 
 
+class _HistoryNumber(str):
+    """A number lexeme validated by the JSON decoder."""
+
+
+def _dump_history_body(value: Any) -> str:
+    if isinstance(value, _HistoryNumber):
+        return value
+    if isinstance(value, dict):
+        return "{" + ", ".join(
+            json.dumps(key, ensure_ascii=False) + ": " + _dump_history_body(item) for key, item in value.items()
+        ) + "}"
+    if isinstance(value, list):
+        return "[" + ", ".join(map(_dump_history_body, value)) + "]"
+    return json.dumps(value, ensure_ascii=False)
+
+
 def _redact_decoded_values(value: Any) -> Any:
+    if isinstance(value, _HistoryNumber):
+        return value
     if isinstance(value, str):
         # Tool arguments can contain JSON strings themselves (e.g. an HTTP body).
         if value.lstrip()[:1] in ("{", "[", '"'):
             try:
-                decoded = json.loads(value)
+                decoded = json.loads(value, parse_int=_HistoryNumber, parse_float=_HistoryNumber)
             except ValueError:
                 pass
             else:
                 # Re-render even unchanged values: the parser discards duplicate
                 # object fields, so the original text may contain unexamined data.
-                value = json.dumps(_redact_decoded_values(decoded), ensure_ascii=False)
+                value = _dump_history_body(_redact_decoded_values(decoded))
         return redact_sensitive_text(value, force=True)
     if isinstance(value, dict):
         return {_redact_decoded_values(key): _redact_decoded_values(item) for key, item in value.items()}
