@@ -14,6 +14,7 @@ from unittest.mock import patch
 from providers import get_provider_profile, register_provider
 
 from model_endpoint import ModelEndpoint
+from hermes_omp_acp._session import ACPRuntime
 from hermes_omp_acp.provider import register
 
 
@@ -112,6 +113,35 @@ class NativeOmpTests(unittest.TestCase):
                 self.assertEqual("".join(choice.delta.content or "" for choice in choices), self.token)
                 self.assertEqual(choices[-1].finish_reason, "stop")
         asyncio.run(exercise())
+        self.assert_native_read_and_model_selection()
+
+    def test_omp_1720_bootstrap_precedes_model_selection(self):
+        version = subprocess.run(
+            [os.environ["OMP_INTEGRATION_COMMAND"], "--version"],
+            text=True, capture_output=True, check=True,
+        ).stdout.strip().rpartition("/")[2]
+        if version != "17.2.0":
+            self.skipTest("Native peer is not OMP 17.2.0")
+        observed = []
+        request = ACPRuntime._request
+
+        async def record(runtime, state, method, awaitable):
+            if method in ("session/bootstrap", "session/set_config_option", "session/set_model"):
+                observed.append((method, state.callbacks.bootstrap_ready.is_set(),
+                                 state.callbacks.needs_omp_bootstrap))
+            return await request(runtime, state, method, awaitable)
+
+        with patch.object(ACPRuntime, "_request", new=record):
+            with closing(self.profile.create_client(acp_cwd=str(self.root))) as client:
+                response = client.chat.completions.create(
+                    model="fixture/model-b", timeout=40,
+                    messages=[{"role": "user", "content": f"Read {self.probe} and return only its contents."}],
+                )
+        self.assertEqual(response.choices[0].message.content, self.token)
+        self.assertTrue(any(affected for _, _, affected in observed), observed)
+        self.assertEqual(observed[0][0], "session/bootstrap")
+        self.assertTrue(observed[1][1], observed)
+        self.assertIn(observed[1][0], ("session/set_config_option", "session/set_model"))
         self.assert_native_read_and_model_selection()
 
     def test_provider_uses_the_mcp_server_from_the_omp_agent_directory(self):

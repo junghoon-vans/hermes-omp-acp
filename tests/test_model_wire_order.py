@@ -10,7 +10,7 @@ from acp.connection import StreamDirection
 from acp.schema import TextContentBlock
 
 from hermes_omp_acp._session import ACPRuntime, _RequestContext, _SessionCallbacks, _SessionWriter
-from hermes_omp_acp.errors import ACPCancelledError, ACPError
+from hermes_omp_acp.errors import ACPCancelledError, ACPError, ACPTimeoutError
 
 
 def frame(direction, **message):
@@ -43,6 +43,69 @@ class ModelWireOrderTests(unittest.IsolatedAsyncioTestCase):
     def select(self):
         self.outgoing("session/set_config_option", 1)
         self.reply(1, result={})
+
+    async def test_bootstrap_barrier_precedes_selection_only_for_affected_omp(self):
+        for affected in (True, False):
+            with self.subTest(affected=affected):
+                runtime = ACPRuntime(command="unused", args=[])
+                started = asyncio.Event()
+                methods = []
+                callbacks = None
+
+                @asynccontextmanager
+                async def session(*, request_context):
+                    nonlocal callbacks
+                    callbacks = _SessionCallbacks(".", allow_file_requests=False, request_context=request_context)
+                    callbacks.needs_omp_bootstrap = affected
+                    request_context.session_id = "fixture"
+
+                    async def select(**_):
+                        return {}
+
+                    async def prompt(**_):
+                        return {"stopReason": "end_turn"}
+
+                    yield SimpleNamespace(
+                        callbacks=callbacks, request_context=request_context,
+                        connection=SimpleNamespace(set_session_model=select, prompt=prompt),
+                        session={"sessionId": "fixture"},
+                    )
+
+                async def request(_state, method, awaitable):
+                    methods.append(method)
+                    if method == "session/bootstrap":
+                        started.set()
+                    return await awaitable
+
+                with patch.object(runtime, "_session", side_effect=session), patch.object(runtime, "_request", side_effect=request):
+                    task = asyncio.create_task(runtime.run("hello", "fixture/model", 30))
+                    try:
+                        if affected:
+                            await asyncio.wait_for(started.wait(), 2)
+                            self.assertEqual(methods, ["session/bootstrap"])
+                            callbacks.observe(frame(StreamDirection.INCOMING, method="session/update", params={
+                                "sessionId": "other", "update": {"sessionUpdate": "available_commands_update"},
+                            }))
+                            self.assertFalse(callbacks.bootstrap_ready.is_set())
+                            callbacks.observe(frame(StreamDirection.INCOMING, method="session/update", params={
+                                "sessionId": "fixture", "update": {"sessionUpdate": "available_commands_update"},
+                            }))
+                        await task
+                    finally:
+                        if not task.done():
+                            task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+                self.assertEqual(methods, (["session/bootstrap"] if affected else []) + [
+                    "session/set_model", "session/prompt",
+                ])
+
+    def test_bootstrap_update_before_session_response_is_retained(self):
+        self.context.session_id = None
+        self.callbacks.observe(frame(StreamDirection.INCOMING, method="session/update", params={
+            "sessionId": "fixture", "update": {"sessionUpdate": "available_commands_update"},
+        }))
+        self.assertEqual(self.callbacks.bootstrap_session_id, "fixture")
+        self.assertFalse(self.callbacks.bootstrap_ready.is_set())
 
     def test_only_correlated_success_enables_tracking_in_wire_order(self):
         self.outgoing("session/set_config_option", 1)
@@ -249,6 +312,37 @@ class ModelWireOrderTests(unittest.IsolatedAsyncioTestCase):
     async def test_deadline_while_selection_write_drains_preserves_later_switch(self):
         await self._assert_deadline_preserves_mismatch("selection-drain")
 
+    async def test_switch_after_deadline_before_timeout_callback_is_ignored(self):
+        self.select()
+        with self.assertRaises(TimeoutError):
+            async with asyncio.timeout(None) as deadline:
+                self.context.deadline = deadline
+                deadline.reschedule(asyncio.get_running_loop().time())
+                self.assertFalse(deadline.expired())
+                self.callbacks.observe(update("replacement"))
+                self.assertIsNone(self.context.model_mismatch)
+                await asyncio.Event().wait()
+
+    async def test_switch_after_deadline_callback_before_cleanup_is_ignored(self):
+        self.select()
+        with self.assertRaises(TimeoutError):
+            async with asyncio.timeout(None) as deadline:
+                self.context.deadline = deadline
+                deadline.reschedule(asyncio.get_running_loop().time())
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    self.assertTrue(deadline.expired())
+                    self.callbacks.observe(update("replacement"))
+                    self.assertIsNone(self.context.model_mismatch)
+                    raise
+
+    async def test_switch_during_deadline_cancellation_remains_timeout(self):
+        await self._assert_deadline_preserves_mismatch("after-deadline")
+
+    async def test_switch_during_deadline_cleanup_remains_timeout(self):
+        await self._assert_deadline_preserves_mismatch("after-cleanup")
+
     async def _assert_deadline_preserves_mismatch(self, phase):
         runtime = ACPRuntime(command="unused", args=[])
         stopping = asyncio.Event()
@@ -261,13 +355,15 @@ class ModelWireOrderTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.Event().wait()
 
         async def cleanup(*tasks, **kwargs):
-            if phase in ("cleanup", "selection-cleanup"):
+            if phase in ("cleanup", "selection-cleanup", "after-cleanup"):
                 if phase == "selection-cleanup":
                     active_callbacks.observe(update("replacement"))
                 stopping.set()
                 try:
                     await stall()
                 finally:
+                    if phase == "after-cleanup":
+                        active_callbacks.observe(update("replacement"))
                     await gather(*tasks, **kwargs)
             return await gather(*tasks, **kwargs)
 
@@ -282,13 +378,18 @@ class ModelWireOrderTests(unittest.IsolatedAsyncioTestCase):
 
             async def prompt(**_):
                 request_context.prompt_dispatched = True
+                if phase not in ("after-deadline", "after-cleanup"):
+                    callbacks.observe(update("replacement"))
+                elif phase == "after-deadline":
+                    stopping.set()
                 if phase == "before-waiter":
                     deadline.reschedule(asyncio.get_running_loop().time())
-                callbacks.observe(update("replacement"))
-                if phase != "cleanup":
+                if phase not in ("cleanup", "after-cleanup"):
                     await stall()
 
             async def cancel(_session_id):
+                if phase == "after-deadline":
+                    callbacks.observe(update("replacement"))
                 stopping.set()
                 if phase == "peer-stop":
                     await stall()
@@ -296,8 +397,8 @@ class ModelWireOrderTests(unittest.IsolatedAsyncioTestCase):
             async def drain():
                 callbacks.observe(frame(StreamDirection.INCOMING, id=1, result={}))
                 if phase == "selection-drain":
-                    deadline.reschedule(asyncio.get_running_loop().time())
                     callbacks.observe(update("replacement"))
+                    deadline.reschedule(asyncio.get_running_loop().time())
                     stopping.set()
                     await stall()
 
@@ -330,8 +431,12 @@ class ModelWireOrderTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(deadline.expired())
                 else:
                     deadline.reschedule(asyncio.get_running_loop().time())
-                with self.assertRaisesRegex(ACPError, "switched to 'replacement'.*'fixture/model'"):
-                    await run
+                if phase in ("after-deadline", "after-cleanup"):
+                    with self.assertRaises(ACPTimeoutError):
+                        await run
+                else:
+                    with self.assertRaisesRegex(ACPError, "switched to 'replacement'.*'fixture/model'"):
+                        await run
             finally:
                 if not run.done():
                     run.cancel()
