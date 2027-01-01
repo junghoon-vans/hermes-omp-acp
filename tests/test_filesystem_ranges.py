@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from acp.exceptions import RequestError
 from agent.redact import redact_sensitive_text
-from hermes_omp_acp._session import ACPRuntime, _RequestContext, _SessionCallbacks
+from hermes_omp_acp._session import ACPRuntime, _RequestContext, _SessionCallbacks, _regular_file_stat
 
 
 class FilesystemRangeTests(unittest.TestCase):
@@ -191,6 +191,41 @@ class FilesystemRangeTests(unittest.TestCase):
         with patch("hermes_omp_acp._session.os.ftruncate", side_effect=delayed_truncate):
             asyncio.run(exercise())
         self.assertEqual(self.path.read_text(encoding="utf-8"), "short")
+
+    def test_file_replaced_after_open_is_not_reported_as_written(self):
+        self.path.write_text("original", encoding="utf-8")
+        original = self.root / "original.txt"
+        os.link(self.path, original)
+        replacement = self.root / "replacement.txt"
+        replacement.write_text("editor save", encoding="utf-8")
+        opened = threading.Event()
+        release = threading.Event()
+
+        def delayed_stat(fd, path):
+            info = _regular_file_stat(fd, path)
+            opened.set()
+            if not release.wait(5):
+                raise TimeoutError("opened file was not released")
+            return info
+
+        async def exercise():
+            request = asyncio.create_task(self.callbacks.write_text_file(
+                content="acp overwrite", path=str(self.path), session_id="fixture",
+            ))
+            try:
+                self.assertTrue(await asyncio.to_thread(opened.wait, 2))
+                replacement.replace(self.path)
+                release.set()
+                with self.assertRaisesRegex(RequestError, "changed while waiting to write"):
+                    await request
+            finally:
+                release.set()
+                await asyncio.gather(request, return_exceptions=True)
+
+        with patch("hermes_omp_acp._session._regular_file_stat", side_effect=delayed_stat):
+            asyncio.run(exercise())
+        self.assertEqual(self.path.read_text(encoding="utf-8"), "editor save")
+        self.assertEqual(original.read_text(encoding="utf-8"), "original")
 
     def test_cancelled_write_is_drained_and_queued_write_cannot_mutate(self):
         async def exercise():

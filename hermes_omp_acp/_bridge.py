@@ -98,17 +98,32 @@ def _redact_decoded_values(value: Any) -> Any:
     if isinstance(value, str):
         # Tool arguments can contain JSON strings themselves (e.g. an HTTP body).
         if value.lstrip()[:1] in ("{", "[", '"'):
+            has_duplicates = False
+
+            def collect_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+                nonlocal has_duplicates
+                obj = dict(pairs)
+                has_duplicates |= len(obj) != len(pairs)
+                return obj
+
             try:
-                decoded = json.loads(value, parse_int=_HistoryNumber, parse_float=_HistoryNumber)
+                decoded = json.loads(
+                    value, parse_int=_HistoryNumber, parse_float=_HistoryNumber, object_pairs_hook=collect_object,
+                )
             except ValueError:
                 pass
             else:
-                # Re-render even unchanged values: the parser discards duplicate
-                # object fields, so the original text may contain unexamined data.
-                value = _dump_history_body(_redact_decoded_values(decoded))
+                scrubbed = _redact_decoded_values(decoded)
+                # Dropped duplicate fields have not been scrubbed, even when
+                # the retained values match the parsed object.
+                if has_duplicates or scrubbed != decoded:
+                    value = _dump_history_body(scrubbed)
         return redact_sensitive_text(value, force=True)
     if isinstance(value, dict):
-        return {_redact_decoded_values(key): _redact_decoded_values(item) for key, item in value.items()}
+        return {
+            redact_sensitive_text(key, force=True) if isinstance(key, str) else key: _redact_decoded_values(item)
+            for key, item in value.items()
+        }
     if isinstance(value, (list, tuple)):
         return [_redact_decoded_values(item) for item in value]
     return value

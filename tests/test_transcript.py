@@ -162,6 +162,20 @@ class TranscriptTests(unittest.TestCase):
         self.assertEqual(decoded["amount"], Decimal(amount))
         self.assertEqual(json.loads(decoded["body"], parse_float=Decimal)["amount"], Decimal(amount))
 
+    def test_history_keeps_opaque_keys_and_unchanged_nested_json_bytes(self):
+        body = '{"amount":1e+03, "items":[1,2]}'
+        fields = {'{"x":1}': "first", '{"x": 1}': "second", "body": body}
+        for arguments in (fields, json.dumps(fields)):
+            with self.subTest(content_type=type(arguments).__name__):
+                prompt = format_messages_as_prompt([
+                    {"role": "assistant", "tool_calls": [_call("id", "lookup", arguments)]},
+                ])
+                encoded = prompt.split("arguments=", 1)[1].splitlines()[0]
+                decoded = json.loads(json.loads(encoded))
+                if isinstance(decoded, str):
+                    decoded = json.loads(decoded)
+                self.assertEqual(decoded, fields)
+
     def test_malformed_history_container_keeps_message_and_latest_request(self):
         prompt = format_messages_as_prompt([
             {"role": "assistant", "content": "Earlier response", "tool_calls": 1},

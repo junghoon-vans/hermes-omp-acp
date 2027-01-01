@@ -520,6 +520,8 @@ def _fs_write_text_file(params: Mapping[str, Any], cwd: str, *, begin_mutation: 
         info = _regular_file_stat(descriptor, path)
         lock = _WRITE_FILE_LOCKS[hash((info.st_dev, info.st_ino)) % len(_WRITE_FILE_LOCKS)]
         with lock:
+            if not os.path.samestat(info, path.stat(follow_symlinks=False)):
+                raise OSError(f"Path '{path}' changed while waiting to write.")
             if not mutation_admitted:
                 begin_mutation()
             os.ftruncate(descriptor, 0)
