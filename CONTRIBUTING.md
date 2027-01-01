@@ -30,7 +30,7 @@ uv run --project "$HERMES_SOURCE" --no-sync python -P -m unittest discover -s te
 
 This local workflow tests the provider source in editable mode and imports Hermes from its source checkout. It jointly resolves the Hermes project dependencies and editable provider requirements, but it is not a full PM-managed source-plugin admission test. CI separately installs the built provider wheel with Hermes source dependencies and runs an isolated official PM Git-install job.
 
-These deterministic tests exercise model discovery and strict selection, synchronous and asynchronous callers, ordered buffered streaming, readiness-gated concurrent sessions, timeout/cancellation/close with child-process reaping, permission cancellation, safe file write/read-back, filesystem restrictions/redaction, reasoning/tool-call conversion, and missing or exited executables. They need no model credentials and use the public provider/client interface rather than private module imports. Provider minimums are Hermes 0.21.4 and OMP 15.7.6, with Python matching Hermes.
+These deterministic tests exercise model discovery and strict selection, synchronous and asynchronous callers, ordered buffered streaming, readiness-gated concurrent sessions, timeout/cancellation/close with child-process reaping, permission cancellation, safe file write/read-back, filesystem restrictions/redaction, reasoning/tool-call conversion, and missing or exited executables. They need no model credentials and use the public provider/client interface rather than private module imports. See [Requirements](README.md#requirements) for the supported Hermes and OMP versions.
 
 ## Native OMP integration
 

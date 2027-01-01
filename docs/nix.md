@@ -15,7 +15,7 @@ nix flake check
 ./result/bin/hermes-omp-acp-skills
 ```
 
-The default package uses Python 3.13, suitable for Hermes 0.21.4, and includes
+The standalone default package uses Python 3.13 and includes
 both plugin entry points, the `hermes-omp-acp-skills` command, packaged OMP ACP
 usage guidance, and the external `omp-web-search` skill. Checks inspect the
 installed distribution outside the source tree and exercise the command in
@@ -136,8 +136,9 @@ The snippet supplies the provider environment; it does not define a Hermes
 package. Add your existing Hermes derivation to `withPackages`, using the same
 `pythonPackages` for its dependencies. If your Hermes package wraps its own
 interpreter, rebuild that wrapper to use this runtime; merely placing two
-executables on PATH is insufficient. Use Python 3.11–3.13 for Hermes 0.21.4
-or Python 3.14 for Hermes 0.22.x.
+executables on PATH is insufficient. Use the same Python version that builds
+and runs your Hermes package; CI tests the minimum Hermes release with Python
+3.14.
 
 For an existing customized Python interpreter, compose the Python-scope overlay
 instead of replacing its overrides:
