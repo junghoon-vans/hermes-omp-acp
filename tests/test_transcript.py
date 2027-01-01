@@ -170,6 +170,23 @@ class TranscriptTests(unittest.TestCase):
         decoded = json.loads(json.loads(json.loads(encoded)))
         self.assertEqual(decoded, {"document": "***", "path": "visible.txt"})
 
+    def test_registered_field_preserves_other_serialized_arguments(self):
+        fixture = "synthetic-registered-field-value"
+        self.addCleanup(clear_vault_redaction_values)
+        register_vault_redaction_value(fixture)
+        arguments = {"field": fixture, "path": "visible.txt"}
+        for value in (arguments, json.dumps(arguments)):
+            with self.subTest(content_type=type(value).__name__):
+                prompt = format_messages_as_prompt([
+                    {"role": "assistant", "tool_calls": [_call("id", "lookup", value)]},
+                ])
+                encoded = prompt.split("arguments=", 1)[1].splitlines()[0]
+                decoded = json.loads(json.loads(encoded))
+                if isinstance(decoded, str):
+                    decoded = json.loads(decoded)
+                self.assertEqual(decoded["path"], "visible.txt")
+                self.assertNotIn(fixture, decoded["field"])
+
     def test_escaped_vault_values_are_omitted_from_decoded_history(self):
         fixture = 'opaque"credential\\for-testing'
         self.addCleanup(clear_vault_redaction_values)

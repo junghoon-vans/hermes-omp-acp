@@ -112,23 +112,23 @@ def _redact_decoded_values(value: Any) -> Any:
                 has_duplicates |= len(obj) != len(pairs)
                 return obj
 
+            vault_safe = redact_registered_vault_values(value)
             try:
                 decoded = json.loads(
-                    value, parse_int=_HistoryNumber, parse_float=_HistoryNumber, object_pairs_hook=collect_object,
+                    vault_safe, parse_int=_HistoryNumber, parse_float=_HistoryNumber, object_pairs_hook=collect_object,
                 )
             except ValueError:
-                pass
-            else:
-                # A registered credential may be the whole serialized document,
-                # not an individual value. Don't risk a partial JSON replacement.
-                if redact_registered_vault_values(value) != value:
+                if vault_safe != value:
+                    # Redaction crossed JSON syntax, e.g. a registered document.
+                    # Do not forward the original or partially masked JSON.
                     return "***"
+            else:
                 scrubbed = _redact_decoded_values(decoded)
                 # Dropped duplicate fields have not been scrubbed, even when
                 # the retained values match the parsed object.
                 if has_duplicates or scrubbed != decoded:
                     return _dump_history_body(scrubbed)
-                return value
+                return vault_safe
         return redact_sensitive_text(value, force=True)
     if isinstance(value, dict):
         result = {}
