@@ -72,7 +72,10 @@ def _render_tool_calls(tool_calls: Any, tool_names: dict[str, str]) -> list[str]
     def historical_value(value: Any, *, redact: bool = False) -> str:
         if redact and isinstance(value, str):
             value = redact_sensitive_text(value, force=True)
-        encoded = json.dumps(value, ensure_ascii=False)
+        try:
+            encoded = json.dumps(value, ensure_ascii=False)
+        except (TypeError, ValueError, RecursionError):
+            return '"[unserializable historical value omitted]"'
         if redact and not isinstance(value, str):
             encoded = redact_sensitive_text(encoded, force=True)
         return json.dumps(encoded, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e")

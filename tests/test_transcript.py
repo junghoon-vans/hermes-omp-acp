@@ -78,6 +78,18 @@ class TranscriptTests(unittest.TestCase):
         self.assertIn("Assistant:\nEarlier response", prompt)
         self.assertIn("User:\nContinue", prompt)
 
+    def test_unserializable_arguments_do_not_drop_call_or_latest_request(self):
+        prompt = format_messages_as_prompt([
+            {"role": "assistant", "tool_calls": [_call("call-id", "lookup", {"data": b"binary"})]},
+            {"role": "user", "content": "Continue"},
+        ])
+        self.assertIn("Historical tool call:", prompt)
+        self.assertIn("call-id", prompt)
+        self.assertIn("lookup", prompt)
+        self.assertIn("[unserializable historical value omitted]", prompt)
+        self.assertNotIn("binary", prompt)
+        self.assertIn("User:\nContinue", prompt)
+
     def test_attachments_are_flagged_without_sending_their_data(self):
         prompt = format_messages_as_prompt([{"role": "user", "content": [
             {"type": "text", "text": "Compare these"},

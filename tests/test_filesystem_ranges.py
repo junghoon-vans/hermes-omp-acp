@@ -1,6 +1,7 @@
 """ACP filesystem range and redaction regressions."""
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import tempfile
@@ -331,6 +332,51 @@ class FilesystemRangeTests(unittest.TestCase):
                     self.assertEqual(reads, [1])
                 finally:
                     release.set()
+
+        asyncio.run(exercise())
+
+    def test_drain_does_not_wait_for_executor_queued_write(self):
+        async def exercise():
+            loop = asyncio.get_running_loop()
+            busy = asyncio.Event()
+            queued = asyncio.Event()
+            release = threading.Event()
+            executor = ThreadPoolExecutor(max_workers=1)
+            loop.set_default_executor(executor)
+
+            def occupy_worker():
+                loop.call_soon_threadsafe(busy.set)
+                release.wait(5)
+
+            occupying = loop.run_in_executor(None, occupy_worker)
+            submit = executor.submit
+
+            def submit_write(*args, **kwargs):
+                result = submit(*args, **kwargs)
+                queued.set()
+                return result
+
+            try:
+                async with asyncio.timeout(2):
+                    await busy.wait()
+                    with (
+                        patch.object(executor, "submit", side_effect=submit_write),
+                        patch("hermes_omp_acp._session._fs_write_text_file") as write_file,
+                    ):
+                        request = asyncio.create_task(self.callbacks.write_text_file(
+                            content="queued", path=str(self.path), session_id="fixture",
+                        ))
+                        await queued.wait()
+                        self.assertFalse(await self.callbacks.drain_file_workers())
+                        self.assertFalse(occupying.done())
+                        with self.assertRaisesRegex(RequestError, "file writes have stopped"):
+                            await request
+                        release.set()
+                        await occupying
+                        write_file.assert_not_called()
+            finally:
+                release.set()
+                await occupying
 
         asyncio.run(exercise())
 

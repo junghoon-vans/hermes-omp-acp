@@ -581,7 +581,9 @@ class _SessionCallbacks:
         self.request_context = request_context
         # File work runs off the event loop; keep it in request order.
         self._file_lock = asyncio.Lock()
-        self._file_workers: set[asyncio.Task[Any]] = set()
+        self._file_worker: asyncio.Task[None] | None = None
+        self._write_start_lock = threading.Lock()
+        self._write_started = False
         self.text_parts: list[str] = []
         self.reasoning_parts: list[str] = []
         self.initializing = True
@@ -663,7 +665,15 @@ class _SessionCallbacks:
             raise RequestError(-32602, str(exc)) from exc
         return ReadTextFileResponse(content=result["content"])
 
-    async def _finish_file_worker(self, worker: asyncio.Task[Any]) -> Any:
+    def _cancel_unstarted_write(self, worker: asyncio.Task[None]) -> bool:
+        with self._write_start_lock:
+            if self._write_started:
+                return False
+            self.request_context.file_requests_stopped.set()
+        worker.cancel()
+        return True
+
+    async def _finish_file_worker(self, worker: asyncio.Task[None]) -> None:
         # Cancellation cannot stop a thread. Keep the ordering lock until it
         # finishes, even if the callback is cancelled repeatedly.
         interrupted = False
@@ -671,30 +681,34 @@ class _SessionCallbacks:
             try:
                 await asyncio.shield(worker)
             except asyncio.CancelledError:
+                current = asyncio.current_task()
+                if worker.cancelled() and (current is None or not current.cancelling()):
+                    raise PermissionError("ACP file writes have stopped for this session.") from None
                 interrupted = True
+                if self._cancel_unstarted_write(worker):
+                    raise
             except Exception:
                 if interrupted:
                     raise asyncio.CancelledError from None
                 raise
         if interrupted:
             raise asyncio.CancelledError
-        return worker.result()
+        if worker.cancelled():
+            raise PermissionError("ACP file writes have stopped for this session.")
+        worker.result()
 
     async def drain_file_workers(self) -> bool:
         self.request_context.file_requests_stopped.set()
-        interrupted = False
-        while self._file_workers:
-            workers = tuple(self._file_workers)
-            for worker in workers:
-                try:
-                    await self._finish_file_worker(worker)
-                except asyncio.CancelledError:
-                    interrupted = True
-                except Exception:
-                    pass
-                finally:
-                    self._file_workers.discard(worker)
-        return interrupted
+        worker = self._file_worker
+        if worker is None or self._cancel_unstarted_write(worker):
+            return False
+        try:
+            await self._finish_file_worker(worker)
+        except asyncio.CancelledError:
+            return True
+        except Exception:
+            pass
+        return False
 
     async def write_text_file(
         self,
@@ -706,18 +720,23 @@ class _SessionCallbacks:
         self._ensure_file_access("fs/write_text_file")
         try:
             async with self._file_lock:
+                if self.request_context.file_requests_stopped.is_set():
+                    raise PermissionError("ACP file writes have stopped for this session.")
+
                 def write_if_active() -> None:
-                    if self.request_context.file_requests_stopped.is_set():
-                        raise PermissionError("ACP file writes have stopped for this session.")
+                    with self._write_start_lock:
+                        if self.request_context.file_requests_stopped.is_set():
+                            raise PermissionError("ACP file writes have stopped for this session.")
+                        self._write_started = True
                     _fs_write_text_file({"path": path, "content": content}, self.cwd)
 
+                self._write_started = False
                 worker = asyncio.create_task(asyncio.to_thread(write_if_active))
-                self._file_workers.add(worker)
+                self._file_worker = worker
                 try:
                     await self._finish_file_worker(worker)
                 finally:
-                    if worker.done():
-                        self._file_workers.discard(worker)
+                    self._file_worker = None
         except Exception as exc:
             raise RequestError(-32602, str(exc)) from exc
 
