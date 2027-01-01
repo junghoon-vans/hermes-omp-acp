@@ -576,6 +576,7 @@ class _RequestContext:
     cancel_task: asyncio.Task[Any] | None = None
     cancel_requested: bool = False
     model_mismatch: ACPError | None = None
+    deadline: asyncio.Timeout | None = None
 
 
 class _SessionCallbacks:
@@ -600,6 +601,9 @@ class _SessionCallbacks:
         self.initializing = True
         self.initialize_request_id: int | str | None = None
         self.initialize_response: Mapping[str, Any] | None = None
+        self.bootstrap_session_id: str | None = None
+        self.bootstrap_ready = asyncio.Event()
+        self.needs_omp_bootstrap = False
 
     def observe(self, event: StreamEvent) -> None:
         if self.initializing:
@@ -634,10 +638,16 @@ class _SessionCallbacks:
         if message.get("method") != "session/update":
             return
         params = _as_mapping(message.get("params"))
-        if params.get("sessionId") != self.request_context.session_id:
-            return
         update_data = _as_mapping(params.get("update"))
         kind = str(update_data.get("sessionUpdate") or update_data.get("session_update") or "").strip()
+        session_id = params.get("sessionId")
+        if kind == "available_commands_update" and isinstance(session_id, str):
+            if self.request_context.session_id == session_id:
+                self.bootstrap_ready.set()
+            elif self.request_context.session_id is None:
+                self.bootstrap_session_id = session_id
+        if session_id != self.request_context.session_id:
+            return
         if kind == "config_option_update":
             self._check_model(update_data)
             return
@@ -654,6 +664,7 @@ class _SessionCallbacks:
         """Latch the first switch away from the selected model, even if OMP reverts it."""
         context = self.request_context
         if (not self.selection_accepted or self.model_tracking_done
+                or (context.deadline is not None and context.deadline.expired())
                 or self.expected_model is None or context.model_mismatch is not None):
             return
         current = (_model_config_option(update) or {}).get("currentValue")
@@ -1136,6 +1147,11 @@ class ACPRuntime:
                     # Check the correlated wire result instead, outside observe:
                     # the SDK logs and suppresses observer exceptions.
                     _validate_protocol_version(raw_initialize_result)
+                    agent_info = _as_mapping(_as_mapping(raw_initialize_result).get("agentInfo"))
+                    callbacks.needs_omp_bootstrap = (
+                        agent_info.get("name") == "oh-my-pi"
+                        and agent_info.get("version") == "17.2.0"
+                    )
                     _validate_mcp_transports(mcp_servers, initialize_result)
                     session = await self._request(
                         state,
@@ -1153,6 +1169,8 @@ class ACPRuntime:
                         )
                     state.session = session_data
                     request_context.session_id = str(session_data["sessionId"])
+                    if callbacks.bootstrap_session_id == request_context.session_id:
+                        callbacks.bootstrap_ready.set()
                     yield state
             except FileNotFoundError as exc:
                 raise ACPError(
@@ -1189,10 +1207,18 @@ class ACPRuntime:
     async def run(self, prompt: str, model: str | None, timeout_seconds: float) -> tuple[str, str, str]:
         request_context = _RequestContext()
         try:
-            async with asyncio.timeout(timeout_seconds):
+            async with asyncio.timeout(timeout_seconds) as deadline:
+                request_context.deadline = deadline
                 async with self._session(request_context=request_context) as state:
                     requested_model = str(model or "").strip()
                     if requested_model:
+                        if state.callbacks.needs_omp_bootstrap:
+                            # In OMP 17.2.0 this is the first update for a new
+                            # session before any selection or prompt. Its
+                            # bootstrap installs the model listener first.
+                            await self._request(
+                                state, "session/bootstrap", state.callbacks.bootstrap_ready.wait(),
+                            )
                         request_context.phase = "model_selection"
                         request_context.method = None
                         request_context.prompt_dispatched = False
