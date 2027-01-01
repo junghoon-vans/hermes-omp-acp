@@ -559,6 +559,11 @@ class _SessionCallbacks:
         self.expected_model: str | None = None
         self.replacement_model: str | None = None
         self.model_replaced = asyncio.Event()
+        self.wire_method: str | None = None
+        self.wire_id: int | str | None = None
+        self.wire_pending: list[Mapping[str, Any]] = []
+        self.selection_accepted = False
+        self.model_tracking_done = False
         self.initializing = True
         self.initialize_request_id: int | str | None = None
         self.initialize_response: Mapping[str, Any] | None = None
@@ -583,18 +588,38 @@ class _SessionCallbacks:
                     or event.message["id"] == self.initialize_request_id
                 ):
                     self.initialize_response = event.message
-        # ACP's observer runs after the JSON-RPC frame has been drained to stdin.
-        if (
-            event.direction == StreamDirection.OUTGOING
-            and event.message.get("method") == "session/prompt"
-        ):
-            self.request_context.prompt_dispatched = True
+        # The outgoing observer runs after drain, so an incoming frame can
+        # precede it. Replay those frames once the wire request id is known.
+        if event.direction == StreamDirection.OUTGOING and event.message.get("method") == self.wire_method:
+            self.wire_id = event.message.get("id")
+            if self.wire_method == "session/prompt":
+                self.request_context.prompt_dispatched = True
+            pending, self.wire_pending = self.wire_pending, []
+            for message in pending:
+                self._observe_incoming(message)
             return
-        # The SDK dispatches callbacks in background tasks. Ingest updates on
-        # receipt so a prompt response cannot overtake its final text chunks.
-        if event.direction != StreamDirection.INCOMING or event.message.get("method") != "session/update":
+        if event.direction != StreamDirection.INCOMING:
             return
-        params = _as_mapping(event.message.get("params"))
+        if self.wire_method is not None and self.wire_id is None:
+            if (self.wire_method != "session/prompt" or self.wire_pending
+                    or "method" not in event.message):
+                self.wire_pending.append(event.message)
+                return
+        self._observe_incoming(event.message)
+
+    def _observe_incoming(self, message: Mapping[str, Any]) -> None:
+        if "method" not in message and message.get("id") == self.wire_id and self.wire_id is not None:
+            if self.wire_method in ("session/set_config_option", "session/set_model") and "result" in message:
+                self.selection_accepted = True
+            elif self.wire_method == "session/prompt":
+                self.model_tracking_done = True
+            return
+        # Ingest updates synchronously, in wire order, before SDK callbacks.
+        if message.get("method") != "session/update":
+            return
+        params = _as_mapping(message.get("params"))
+        if params.get("sessionId") != self.request_context.session_id:
+            return
         update_data = _as_mapping(params.get("update"))
         kind = str(update_data.get("sessionUpdate") or update_data.get("session_update") or "").strip()
         if kind == "config_option_update":
@@ -611,7 +636,8 @@ class _SessionCallbacks:
 
     def _check_model(self, update: Mapping[str, Any]) -> None:
         """Latch the first switch away from the selected model, even if OMP reverts it."""
-        if self.expected_model is None or self.replacement_model is not None:
+        if (not self.selection_accepted or self.model_tracking_done
+                or self.expected_model is None or self.replacement_model is not None):
             return
         current = (_model_config_option(update) or {}).get("currentValue")
         if current is not None and current != self.expected_model:
@@ -796,7 +822,7 @@ class ACPRuntime:
                 context.connection.cancel(context.session_id),
                 timeout=_CANCEL_SEND_TIMEOUT,
             )
-        except (Exception, asyncio.CancelledError):
+        except Exception:
             return False
 
         prompt_task = context.prompt_task
@@ -804,7 +830,7 @@ class ACPRuntime:
             return False
         try:
             await asyncio.wait_for(asyncio.shield(prompt_task), timeout=_CANCEL_CONFIRM_TIMEOUT)
-        except (TimeoutError, asyncio.CancelledError):
+        except TimeoutError:
             return False
         except Exception:
             # A terminal RPC error also confirms that the prompt has settled.
@@ -843,8 +869,12 @@ class ACPRuntime:
         context = state.request_context
         context.phase = _request_phase(method)
         context.method = method
+        if method in ("session/set_config_option", "session/set_model", "session/prompt"):
+            state.callbacks.wire_method = method
+            state.callbacks.wire_id = None
+            state.callbacks.wire_pending = []
         if method == "session/prompt":
-            context.prompt_dispatched = None
+            context.prompt_dispatched = False
 
         async def guarded_request() -> Any:
             # Check inside the task, immediately before SDK registration: EOF
@@ -853,6 +883,17 @@ class ACPRuntime:
                 if method == "session/prompt":
                     context.prompt_dispatched = False
                 raise state.stdout.failure
+            if method == "session/prompt" and state.callbacks.replacement_model is not None:
+                raise ACPError(
+                    f"OMP ACP switched to {state.callbacks.replacement_model!r} instead of requested model "
+                    f"{state.callbacks.expected_model!r} before the prompt.",
+                    phase="model_selection",
+                    method=method,
+                    prompt_dispatched=False,
+                    failure_kind="deterministic",
+                )
+            if method == "session/prompt":
+                context.prompt_dispatched = None
             return await awaitable
 
         response_task = asyncio.create_task(guarded_request())
@@ -861,15 +902,24 @@ class ACPRuntime:
         exit_task = asyncio.create_task(state.process.wait())
         read_failure_task = asyncio.create_task(state.stdout.failure_ready.wait())
         model_replaced_task = asyncio.create_task(state.callbacks.model_replaced.wait())
+        stopping_replacement = False
         try:
             await asyncio.wait(
                 (response_task, exit_task, read_failure_task, model_replaced_task),
                 return_when=asyncio.FIRST_COMPLETED,
             )
             if state.callbacks.replacement_model is not None and not context.cancel_requested:
-                if not response_task.done():
+                if method == "session/prompt" and context.prompt_dispatched is not False and not response_task.done():
                     # Stop the replacement model before it does more work.
+                    stopping_replacement = True
                     await self._notify_prompt_cancel(context)
+                if context.cancel_requested:
+                    raise ACPCancelledError(
+                        "OMP ACP request was interrupted.",
+                        phase=context.phase,
+                        method=method,
+                        prompt_dispatched=context.prompt_dispatched,
+                    )
                 raise ACPError(
                     f"OMP ACP switched to {state.callbacks.replacement_model!r} instead of requested model "
                     f"{state.callbacks.expected_model!r} during the prompt.",
@@ -895,7 +945,8 @@ class ACPRuntime:
             await _wait_for_stderr(state.stderr_task)
             raise _process_exit_error(state.process, state.stderr_tail)
         except asyncio.CancelledError as exc:
-            if method == "session/prompt" and not context.cancel_requested and not response_task.done():
+            if (method == "session/prompt" and not context.cancel_requested
+                    and not stopping_replacement and not response_task.done()):
                 # Native task cancellation and the request deadline are local
                 # to this session. Notify its peer before abandoning the turn,
                 # without changing the caller's cancellation/timeout exception.
@@ -1141,6 +1192,7 @@ class ACPRuntime:
                                 failure_kind="deterministic",
                             )
                         method, params = selection
+                        state.callbacks.expected_model = requested_model
                         if method == "session/set_config_option":
                             result = await self._request(
                                 state,
@@ -1173,7 +1225,6 @@ class ACPRuntime:
                                 prompt_dispatched=False,
                                 failure_kind="deterministic",
                             )
-                        state.callbacks.expected_model = requested_model
                     prompt_response = await self._request(
                         state,
                         "session/prompt",

@@ -124,6 +124,21 @@ class CompletionOutcomeTests(unittest.TestCase):
                 self.assertFalse(choice.message.tool_calls)
                 self.assertIn("<tool_call>", choice.message.content)
 
+    def test_prompt_only_describes_the_hermes_bridge_when_tools_are_enabled(self):
+        from hermes_omp_acp._bridge import format_messages_as_prompt
+
+        messages = [{"role": "user", "content": "Read a file"}]
+        tools = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+        for options in ({}, {"tools": []}, {"tools": tools, "tool_choice": "none"}):
+            with self.subTest(options=options):
+                prompt = format_messages_as_prompt(messages, **options)
+                self.assertNotIn("<tool_call>", prompt)
+                self.assertNotIn("lookup", prompt)
+                self.assertIn("Use ACP capabilities", prompt)
+        prompt = format_messages_as_prompt(messages, tools=tools)
+        self.assertIn("<tool_call>", prompt)
+        self.assertIn("lookup", prompt)
+
     def test_only_successful_complete_tool_calls_are_executable(self):
         tools = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
         with closing(self.client("end_turn-tools")) as client:

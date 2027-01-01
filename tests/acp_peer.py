@@ -125,6 +125,11 @@ class Peer(Agent):
     async def prompt(self, prompt, session_id, **kwargs):
         (self.cwd / "prompt-executed").write_text("executed")
 
+        if self.mode == "model-switch-other-session":
+            await self._announce_model("unrelated", "fixture/default")
+            await self.client.session_update(session_id="unrelated", update=update_agent_message_text("wrong"))
+            await self.client.session_update(session_id=session_id, update=update_agent_message_text("answer"))
+            return PromptResponse(stop_reason="end_turn")
         if self.mode == "model-switch-running":
             await self._announce_model(session_id, "fixture/default")
             while not (self.cwd / "prompt-cancelled").exists():

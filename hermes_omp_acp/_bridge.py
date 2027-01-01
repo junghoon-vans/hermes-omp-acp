@@ -24,11 +24,6 @@ _ROLE_LABELS = {
 _PROMPT_PREAMBLE = (
     "You are being used as the active ACP agent backend for Hermes.",
     "Use ACP capabilities to complete tasks.",
-    (
-        "IMPORTANT: If you take an action with a tool, you MUST output tool calls using "
-        "<tool_call>{...}</tool_call> blocks with JSON exactly in OpenAI function-call shape."
-    ),
-    "If no tool is needed, answer normally.",
 )
 
 
@@ -38,7 +33,16 @@ def format_messages_as_prompt(
     tools: list[dict[str, Any]] | None = None,
     tool_choice: Any = None,
 ) -> str:
-    sections: list[str] = [*_PROMPT_PREAMBLE, *render_tool_bridge_sections(tools, tool_choice)]
+    sections: list[str] = [*_PROMPT_PREAMBLE]
+    if accepts_tool_calls(tools, tool_choice):
+        sections.extend((
+            (
+                "IMPORTANT: If you take an action with a Hermes tool, you MUST output tool calls using "
+                "<tool_call>{...}</tool_call> blocks with JSON exactly in OpenAI function-call shape."
+            ),
+            "If no Hermes tool is needed, answer normally.",
+            *render_tool_bridge_sections(tools, tool_choice),
+        ))
     transcript: list[str] = []
     for message in (item for item in messages if isinstance(item, dict)):
         role = str(message.get("role") or "unknown").strip().lower()

@@ -312,7 +312,8 @@ class ProviderTests(unittest.TestCase):
         self.assertTrue((self.home / "prompt-cancelled").exists(), "The replacement model was not stopped")
 
     def test_model_updates_that_keep_or_omit_the_requested_model_succeed(self):
-        for mode, model in (("model-unchanged", "fixture/model"), ("model-switch-reverted", None)):
+        for mode, model in (("model-unchanged", "fixture/model"), ("model-switch-reverted", None),
+                            ("model-switch-other-session", "fixture/model")):
             with self.subTest(mode=mode, model=model):
                 args = shlex.join([str(Path(__file__).with_name("acp_peer.py")), mode])
                 with patch.dict(os.environ, {"HERMES_OMP_ACP_ARGS": args}), closing(self.client()) as client:
