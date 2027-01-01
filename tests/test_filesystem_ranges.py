@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from acp.exceptions import RequestError
 from agent.redact import redact_sensitive_text
-from hermes_omp_acp._session import _RequestContext, _SessionCallbacks
+from hermes_omp_acp._session import ACPRuntime, _RequestContext, _SessionCallbacks
 
 
 class FilesystemRangeTests(unittest.TestCase):
@@ -114,6 +114,116 @@ class FilesystemRangeTests(unittest.TestCase):
                 with patch(f"hermes_omp_acp._session.{name}", slow_file_work):
                     asyncio.run(exercise())
                 self.assertEqual(observed, [True])
+
+    def test_cancelled_write_is_drained_and_queued_write_cannot_mutate(self):
+        async def exercise():
+            started = threading.Event()
+            release = threading.Event()
+            writes = []
+
+            def delayed_write(params, cwd):
+                started.set()
+                if not release.wait(5):
+                    raise RuntimeError("write was not released")
+                writes.append(params["content"])
+
+            with patch("hermes_omp_acp._session._fs_write_text_file", side_effect=delayed_write):
+                first = asyncio.create_task(self.callbacks.write_text_file(
+                    content="first", path=str(self.path), session_id="fixture",
+                ))
+                try:
+                    self.assertTrue(await asyncio.to_thread(started.wait, 5))
+                    queued = asyncio.create_task(self.callbacks.write_text_file(
+                        content="second", path=str(self.path), session_id="fixture",
+                    ))
+                    await asyncio.sleep(0)
+                    first.cancel()
+                    await asyncio.sleep(0)
+                    self.assertFalse(first.done())
+                    drain = asyncio.create_task(self.callbacks.drain_file_workers())
+                    await asyncio.sleep(0)
+                    self.assertFalse(drain.done())
+                    self.assertFalse(queued.done())
+                    release.set()
+                    await drain
+                    with self.assertRaises(asyncio.CancelledError):
+                        await first
+                    await queued
+                    self.assertEqual(writes, ["first"])
+                finally:
+                    release.set()
+
+        asyncio.run(exercise())
+
+    def test_close_waits_for_active_write_and_skips_queued_write(self):
+        async def exercise():
+            started = threading.Event()
+            release = threading.Event()
+            writes = []
+            context = self.callbacks.request_context
+            runtime = ACPRuntime(mcp_enabled=False)
+            owner, _ = runtime._begin_session(context)
+
+            def delayed_write(params, cwd):
+                started.set()
+                if not release.wait(5):
+                    raise RuntimeError("write was not released")
+                writes.append(params["content"])
+
+            with (
+                patch("hermes_omp_acp._session._fs_write_text_file", side_effect=delayed_write),
+                patch.object(runtime, "_schedule_cancellation"),
+            ):
+                first = asyncio.create_task(self.callbacks.write_text_file(
+                    content="first", path=str(self.path), session_id="fixture",
+                ))
+                try:
+                    self.assertTrue(await asyncio.to_thread(started.wait, 5))
+                    queued = asyncio.create_task(self.callbacks.write_text_file(
+                        content="second", path=str(self.path), session_id="fixture",
+                    ))
+                    await asyncio.sleep(0)
+                    closing = asyncio.create_task(asyncio.to_thread(runtime.close))
+                    self.assertTrue(await asyncio.to_thread(context.file_requests_stopped.wait, 5))
+                    self.assertFalse(closing.done())
+                    release.set()
+                    await closing
+                    self.assertEqual(writes, ["first"])
+                    await first
+                    await queued
+                    self.assertEqual(writes, ["first"])
+                finally:
+                    release.set()
+                    runtime._finish_session(owner, None)
+
+        asyncio.run(exercise())
+
+    def test_cancelled_write_preserves_cancellation_when_worker_fails(self):
+        async def exercise():
+            started = threading.Event()
+            release = threading.Event()
+
+            def failing_write(params, cwd):
+                started.set()
+                if not release.wait(5):
+                    raise RuntimeError("write was not released")
+                raise OSError("write failed")
+
+            with patch("hermes_omp_acp._session._fs_write_text_file", side_effect=failing_write):
+                request = asyncio.create_task(self.callbacks.write_text_file(
+                    content="first", path=str(self.path), session_id="fixture",
+                ))
+                try:
+                    self.assertTrue(await asyncio.to_thread(started.wait, 5))
+                    request.cancel()
+                    await asyncio.sleep(0)
+                    release.set()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await request
+                finally:
+                    release.set()
+
+        asyncio.run(exercise())
 
     def test_redaction_keeps_multiline_context_and_is_forced(self):
         # Synthetic credentials only. Redact once after joining the range, not

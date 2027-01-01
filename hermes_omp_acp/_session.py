@@ -12,7 +12,7 @@ import tempfile
 import threading
 from collections.abc import AsyncGenerator, Coroutine, Mapping
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
@@ -565,6 +565,8 @@ class _RequestContext:
     prompt_task: asyncio.Task[Any] | None = None
     cancel_task: asyncio.Task[Any] | None = None
     cancel_requested: bool = False
+    file_requests_stopped: threading.Event = field(default_factory=threading.Event)
+    file_write_gate: threading.Lock = field(default_factory=threading.Lock)
 
 
 class _SessionCallbacks:
@@ -580,6 +582,7 @@ class _SessionCallbacks:
         self.request_context = request_context
         # File work runs off the event loop; keep it in request order.
         self._file_lock = asyncio.Lock()
+        self._file_workers: set[asyncio.Task[Any]] = set()
         self.text_parts: list[str] = []
         self.reasoning_parts: list[str] = []
         self.initializing = True
@@ -658,6 +661,39 @@ class _SessionCallbacks:
             raise RequestError(-32602, str(exc)) from exc
         return ReadTextFileResponse(content=result["content"])
 
+    async def _finish_file_worker(self, worker: asyncio.Task[Any]) -> Any:
+        # Cancellation cannot stop a thread. Keep the ordering lock until it
+        # finishes, even if the callback is cancelled repeatedly.
+        interrupted = False
+        while not worker.done():
+            try:
+                await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                interrupted = True
+            except Exception:
+                if interrupted:
+                    raise asyncio.CancelledError from None
+                raise
+        if interrupted:
+            raise asyncio.CancelledError
+        return worker.result()
+
+    async def drain_file_workers(self) -> bool:
+        self.request_context.file_requests_stopped.set()
+        interrupted = False
+        while self._file_workers:
+            workers = tuple(self._file_workers)
+            for worker in workers:
+                try:
+                    await self._finish_file_worker(worker)
+                except asyncio.CancelledError:
+                    interrupted = True
+                except Exception:
+                    pass
+                finally:
+                    self._file_workers.discard(worker)
+        return interrupted
+
     async def write_text_file(
         self,
         content: str,
@@ -668,7 +704,18 @@ class _SessionCallbacks:
         self._ensure_file_access("fs/write_text_file")
         try:
             async with self._file_lock:
-                await asyncio.to_thread(_fs_write_text_file, {"path": path, "content": content}, self.cwd)
+                def write_if_active() -> None:
+                    with self.request_context.file_write_gate:
+                        if not self.request_context.file_requests_stopped.is_set():
+                            _fs_write_text_file({"path": path, "content": content}, self.cwd)
+
+                worker = asyncio.create_task(asyncio.to_thread(write_if_active))
+                self._file_workers.add(worker)
+                try:
+                    await self._finish_file_worker(worker)
+                finally:
+                    if worker.done():
+                        self._file_workers.discard(worker)
         except Exception as exc:
             raise RequestError(-32602, str(exc)) from exc
 
@@ -848,11 +895,25 @@ class ACPRuntime:
             with suppress(RuntimeError):
                 loop.call_soon_threadsafe(self._request_cancel, context)
 
+    @staticmethod
+    def _stop_file_writes(
+        requests: tuple[tuple[asyncio.AbstractEventLoop, _RequestContext], ...],
+    ) -> None:
+        # The event was set under the active lock. A worker must check it while
+        # holding this gate, so acquiring the gate drains only already-started
+        # filesystem mutations, without waiting for the event loop or teardown.
+        for _, request in requests:
+            with request.file_write_gate:
+                pass
+
     def cancel(self) -> None:
-        """Cancel all active requests owned by this client; request timeouts stay local."""
+        """Request cancellation and wait for any running filesystem writes."""
         with self._active_lock:
             requests = tuple((loop, request) for loop, _, request in self._active_tasks.values())
+            for _, request in requests:
+                request.file_requests_stopped.set()
         self._schedule_cancellation(requests)
+        self._stop_file_writes(requests)
 
     async def _request(
         self, state: _SessionState, method: str, awaitable: Coroutine[Any, Any, Any],
@@ -1116,6 +1177,7 @@ class ACPRuntime:
                     cause=exc,
                 ) from _safe_cause(exc)
         finally:
+            interrupted = await callbacks.drain_file_workers()
             cancel_task = request_context.cancel_task
             if cancel_task is not None and not cancel_task.done():
                 cancel_task.cancel()
@@ -1126,6 +1188,8 @@ class ACPRuntime:
                 stderr_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await stderr_task
+            if interrupted:
+                raise asyncio.CancelledError
 
     async def run(self, prompt: str, model: str | None, timeout_seconds: float) -> tuple[str, str, str]:
         request_context = _RequestContext()
@@ -1250,8 +1314,12 @@ class ACPRuntime:
         raise failure
 
     def close(self) -> None:
+        """Request shutdown and wait for any running filesystem writes."""
         with self._active_lock:
             self._generation += 1
             requests = tuple((loop, request) for loop, _, request in self._active_tasks.values())
+            for _, request in requests:
+                request.file_requests_stopped.set()
             self._is_closed = True
         self._schedule_cancellation(requests)
+        self._stop_file_writes(requests)

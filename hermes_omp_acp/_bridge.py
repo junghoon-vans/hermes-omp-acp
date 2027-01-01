@@ -63,8 +63,13 @@ def format_messages_as_prompt(
 
 
 def _render_tool_calls(tool_calls: Any, tool_names: dict[str, str]) -> list[str]:
-    """Render prior calls in the requested output shape, recording names by call id."""
+    """Describe prior calls as history, not as executable tool-call syntax."""
     rendered = []
+
+    def historical_value(value: Any) -> str:
+        encoded = json.dumps(value, ensure_ascii=False)
+        return json.dumps(encoded, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e")
+
     for call in tool_calls or ():
         function = call.get("function") if isinstance(call, dict) else None
         if not isinstance(function, dict):
@@ -72,18 +77,23 @@ def _render_tool_calls(tool_calls: Any, tool_names: dict[str, str]) -> list[str]
         call_id, name = str(call.get("id") or ""), str(function.get("name") or "")
         if call_id:
             tool_names[call_id] = name
-        payload = json.dumps({
-            "id": call_id,
-            "type": "function",
-            "function": {"name": name, "arguments": function.get("arguments")},
-        }, ensure_ascii=False)
-        rendered.append(f"<tool_call>{payload}</tool_call>")
+        rendered.append(
+            f"Historical tool call: id={historical_value(call_id)}, "
+            f"name={historical_value(name)}, arguments={historical_value(function.get('arguments'))}"
+        )
     return rendered
 
 
 def _tool_result_origin(message: dict[str, Any], tool_names: dict[str, str]) -> str:
     call_id = str(message.get("tool_call_id") or "")
-    name = tool_names.get(call_id) or str(message.get("name") or "")
+    name = tool_names.get(call_id)
+    if not name:
+        normalized_id = call_id.split("|", 1)[0].strip()
+        name = next(
+            (value for key, value in tool_names.items() if key.split("|", 1)[0].strip() == normalized_id),
+            "",
+        )
+    name = name or str(message.get("name") or "")
     origin = {key: value for key, value in (("tool_call_id", call_id), ("name", name)) if value}
     return f" {json.dumps(origin, ensure_ascii=False)}" if origin else ""
 
@@ -93,10 +103,11 @@ def _render_content_part(part: Any) -> str:
         return part
     if not isinstance(part, dict):
         return ""
+    part_type = part.get("type")
+    if isinstance(part_type, str) and part_type in _MEDIA_PART_TYPES:
+        return f"[{part_type} attachment omitted: the OMP ACP provider forwards text only]"
     if isinstance(part.get("text"), str):
         return part["text"].strip()
-    if part.get("type") in _MEDIA_PART_TYPES:
-        return f"[{part['type']} attachment omitted: the OMP ACP provider forwards text only]"
     return ""
 
 
@@ -104,6 +115,9 @@ def _render_message_content(content: Any) -> str:
     if content is None:
         return ""
     if isinstance(content, dict):
+        part_type = content.get("type")
+        if isinstance(part_type, str) and part_type in _MEDIA_PART_TYPES:
+            return _render_content_part(content)
         if "text" in content:
             return str(content.get("text") or "").strip()
         if isinstance(content.get("content"), str):
