@@ -573,7 +573,7 @@ class _RequestContext:
     prompt_task: asyncio.Task[Any] | None = None
     cancel_task: asyncio.Task[Any] | None = None
     cancel_requested: bool = False
-    mismatch_during_cancel: ACPError | None = None
+    model_mismatch: ACPError | None = None
 
 
 class _SessionCallbacks:
@@ -632,8 +632,10 @@ class _SessionCallbacks:
         if event.direction != StreamDirection.INCOMING:
             return
         if self.wire_method is not None and self.wire_id is None:
-            if (self.wire_method != "session/prompt" or self.wire_pending
-                    or "method" not in event.message):
+            if self.wire_method != "session/prompt" or (
+                self.request_context.prompt_dispatched is True
+                and (self.wire_pending or "method" not in event.message)
+            ):
                 self.wire_pending.append(event.message)
                 return
         self._observe_incoming(event.message)
@@ -676,7 +678,7 @@ class _SessionCallbacks:
             self.model_replaced.set()
 
     def model_switch_error(self, method: str, timing: str) -> ACPError:
-        return ACPError(
+        error = ACPError(
             f"OMP ACP switched to {self.replacement_model!r} instead of requested model "
             f"{self.expected_model!r} {timing}.",
             phase="model_selection",
@@ -684,6 +686,8 @@ class _SessionCallbacks:
             prompt_dispatched=self.request_context.prompt_dispatched,
             failure_kind="deterministic",
         )
+        self.request_context.model_mismatch = error
+        return error
 
     async def session_update(self, session_id: str, update: Any, **kwargs: Any) -> None:
         # The synchronous stream observer has already consumed this update.
@@ -983,10 +987,10 @@ class ACPRuntime:
                 dispatched = method == "session/prompt" and context.prompt_dispatched is True
                 context.prompt_dispatched = dispatched
                 timing = "during the prompt" if dispatched else "before the prompt"
-                context.mismatch_during_cancel = state.callbacks.model_switch_error(method, timing)
+                state.callbacks.model_switch_error(method, timing)
             if (method == "session/prompt" and not context.cancel_requested
                     and not stopping_replacement and not response_task.done()
-                    and (context.mismatch_during_cancel is None or context.prompt_dispatched)):
+                    and (context.model_mismatch is None or context.prompt_dispatched)):
                 # Native task cancellation and the request deadline are local
                 # to this session. Notify its peer before abandoning the turn,
                 # without changing the caller's cancellation/timeout exception.
@@ -1303,8 +1307,8 @@ class ACPRuntime:
                     prompt_dispatched=request_context.prompt_dispatched,
                     cause=exc,
                 )
-            elif request_context.mismatch_during_cancel is not None:
-                failure = request_context.mismatch_during_cancel
+            elif request_context.model_mismatch is not None:
+                failure = request_context.model_mismatch
             else:
                 failure_kind = (
                     "outcome_unknown"

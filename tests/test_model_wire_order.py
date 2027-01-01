@@ -88,6 +88,7 @@ class ModelWireOrderTests(unittest.IsolatedAsyncioTestCase):
         self.select()
         self.callbacks.wire_method = "session/prompt"
         self.callbacks.wire_id = None
+        self.context.prompt_dispatched = True
         self.reply(2, result={})
         self.callbacks.observe(update("replacement"))
         self.outgoing("session/prompt", 2)
@@ -187,6 +188,7 @@ class ModelWireOrderTests(unittest.IsolatedAsyncioTestCase):
 
                 request = asyncio.create_task(runtime._request(state, "session/prompt", prompt()))
                 await queued.wait()
+                self.reply(1, result={})  # A duplicate selection reply must not mask the next update.
                 self.callbacks.observe(update("replacement"))
                 release.set()
                 await notification
@@ -228,18 +230,31 @@ class ModelWireOrderTests(unittest.IsolatedAsyncioTestCase):
             await task
 
     async def test_deadline_during_replacement_stop_preserves_known_mismatch(self):
-        await self._assert_deadline_preserves_mismatch(expire_before_waiter=False)
+        await self._assert_deadline_preserves_mismatch("peer-stop")
 
     async def test_deadline_before_waiter_resumes_preserves_latched_mismatch(self):
-        await self._assert_deadline_preserves_mismatch(expire_before_waiter=True)
+        await self._assert_deadline_preserves_mismatch("before-waiter")
 
-    async def _assert_deadline_preserves_mismatch(self, *, expire_before_waiter):
+    async def test_deadline_during_request_cleanup_preserves_latched_mismatch(self):
+        await self._assert_deadline_preserves_mismatch("cleanup")
+
+    async def _assert_deadline_preserves_mismatch(self, phase):
         runtime = ACPRuntime(command="unused", args=[])
         stopping = asyncio.Event()
         deadline = asyncio.timeout(None)
+        gather = asyncio.gather
 
         async def stall():
             await asyncio.Event().wait()
+
+        async def cleanup(*tasks, **kwargs):
+            if phase == "cleanup":
+                stopping.set()
+                try:
+                    await stall()
+                finally:
+                    await gather(*tasks, **kwargs)
+            return await gather(*tasks, **kwargs)
 
         @asynccontextmanager
         async def session(*, request_context):
@@ -250,14 +265,15 @@ class ModelWireOrderTests(unittest.IsolatedAsyncioTestCase):
 
             async def prompt(**_):
                 request_context.prompt_dispatched = True
-                if expire_before_waiter:
+                if phase == "before-waiter":
                     deadline.reschedule(asyncio.get_running_loop().time())
                 callbacks.observe(update("replacement"))
-                await stall()
+                if phase != "cleanup":
+                    await stall()
 
             async def cancel(_session_id):
                 stopping.set()
-                if not expire_before_waiter:
+                if phase == "peer-stop":
                     await stall()
 
             request_context.connection = SimpleNamespace(prompt=prompt, cancel=cancel)
@@ -271,11 +287,12 @@ class ModelWireOrderTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(runtime, "_session", side_effect=session),
             patch("hermes_omp_acp._session.asyncio.timeout", return_value=deadline),
+            patch("hermes_omp_acp._session.asyncio.gather", side_effect=cleanup),
         ):
             run = asyncio.create_task(runtime.run("hello", None, 30))
             try:
                 await asyncio.wait_for(stopping.wait(), 2)
-                if expire_before_waiter:
+                if phase == "before-waiter":
                     self.assertTrue(deadline.expired())
                 else:
                     deadline.reschedule(asyncio.get_running_loop().time())
@@ -284,7 +301,7 @@ class ModelWireOrderTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 if not run.done():
                     run.cancel()
-                    await asyncio.gather(run, return_exceptions=True)
+                    await gather(run, return_exceptions=True)
 
     async def test_explicit_cancel_during_replacement_stop_keeps_cancel_handoff(self):
         self.select()
