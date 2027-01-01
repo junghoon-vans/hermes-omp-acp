@@ -120,10 +120,7 @@ def _redact_decoded_values(value: Any) -> Any:
                     value = _dump_history_body(scrubbed)
         return redact_sensitive_text(value, force=True)
     if isinstance(value, dict):
-        return {
-            redact_sensitive_text(key, force=True) if isinstance(key, str) else key: _redact_decoded_values(item)
-            for key, item in value.items()
-        }
+        return {_redact_decoded_values(key): _redact_decoded_values(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
         return [_redact_decoded_values(item) for item in value]
     return value

@@ -176,6 +176,19 @@ class TranscriptTests(unittest.TestCase):
                     decoded = json.loads(decoded)
                 self.assertEqual(decoded, fields)
 
+    def test_json_encoded_cache_keys_are_redacted_before_replay(self):
+        fixture = "sk-fixture-credential-for-tests-0123456789"
+        escaped = "".join(f"\\u{ord(char):04x}" for char in fixture)
+        arguments = json.dumps({f'{{"value":"{escaped}"}}': "cached"})
+        prompt = format_messages_as_prompt([
+            {"role": "assistant", "tool_calls": [_call("id", "lookup", arguments)]},
+        ])
+        encoded = prompt.split("arguments=", 1)[1].splitlines()[0]
+        decoded = json.loads(json.loads(json.loads(encoded)))
+        [(key, value)] = decoded.items()
+        self.assertNotEqual(json.loads(key)["value"], fixture)
+        self.assertEqual(value, "cached")
+
     def test_malformed_history_container_keeps_message_and_latest_request(self):
         prompt = format_messages_as_prompt([
             {"role": "assistant", "content": "Earlier response", "tool_calls": 1},
