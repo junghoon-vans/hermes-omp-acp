@@ -161,14 +161,19 @@ class TranscriptTests(unittest.TestCase):
         document = '{"account":"synthetic","value":"structured-fixture"}'
         self.addCleanup(clear_vault_redaction_values)
         register_vault_redaction_value(document)
-        prompt = format_messages_as_prompt([
-            {"role": "assistant", "tool_calls": [_call(
-                "id", "lookup", json.dumps({"document": document, "path": "visible.txt"}),
-            )]},
-        ])
-        encoded = prompt.split("arguments=", 1)[1].splitlines()[0]
-        decoded = json.loads(json.loads(json.loads(encoded)))
-        self.assertEqual(decoded, {"document": "***", "path": "visible.txt"})
+        for arguments in (
+            json.dumps({"document": document, "path": "visible.txt"}),
+            {"document": json.loads(document), "path": "visible.txt"},
+        ):
+            with self.subTest(content_type=type(arguments).__name__):
+                prompt = format_messages_as_prompt([
+                    {"role": "assistant", "tool_calls": [_call("id", "lookup", arguments)]},
+                ])
+                encoded = prompt.split("arguments=", 1)[1].splitlines()[0]
+                decoded = json.loads(json.loads(encoded))
+                if isinstance(decoded, str):
+                    decoded = json.loads(decoded)
+                self.assertEqual(decoded, {"document": "***", "path": "visible.txt"})
 
     def test_registered_field_preserves_other_serialized_arguments(self):
         fixture = "synthetic-registered-field-value"

@@ -98,7 +98,7 @@ def _dump_history_body(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
-def _redact_decoded_values(value: Any) -> Any:
+def _redact_decoded_values(value: Any, *, serialized_source: bool = False) -> Any:
     if isinstance(value, _HistoryNumber):
         return value
     if isinstance(value, str):
@@ -123,24 +123,32 @@ def _redact_decoded_values(value: Any) -> Any:
                     # Do not forward the original or partially masked JSON.
                     return "***"
             else:
-                scrubbed = _redact_decoded_values(decoded)
+                scrubbed = _redact_decoded_values(decoded, serialized_source=True)
                 # Dropped duplicate fields have not been scrubbed, even when
                 # the retained values match the parsed object.
                 if has_duplicates or scrubbed != decoded:
                     return _dump_history_body(scrubbed)
                 return vault_safe
         return redact_sensitive_text(value, force=True)
+    if isinstance(value, (dict, list, tuple)) and not serialized_source:
+        # Native arguments have no original JSON bytes to check. Test the common
+        # JSON encodings for a whole vault document before visiting its members.
+        for separators in (None, (",", ":")):
+            encoded = json.dumps(value, ensure_ascii=False, separators=separators)
+            masked = redact_registered_vault_values(encoded)
+            if not masked.startswith(("{", "[")):
+                return "***"
     if isinstance(value, dict):
         result = {}
         for key, item in value.items():
-            safe_key = _redact_decoded_values(key)
+            safe_key = _redact_decoded_values(key, serialized_source=serialized_source)
             if isinstance(key, str) and (key.casefold() in _CREDENTIAL_HEADERS or is_secret_field_name(key)):
                 result[safe_key] = item if item is None or item == "" else "***"
             else:
-                result[safe_key] = _redact_decoded_values(item)
+                result[safe_key] = _redact_decoded_values(item, serialized_source=serialized_source)
         return result
     if isinstance(value, (list, tuple)):
-        return [_redact_decoded_values(item) for item in value]
+        return [_redact_decoded_values(item, serialized_source=serialized_source) for item in value]
     return value
 
 
