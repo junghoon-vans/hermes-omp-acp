@@ -12,7 +12,7 @@ installation configurations:
 
 | Hermes source | OMP | Python | Hermes source extra |
 | --- | --- | --- | --- |
-| 0.21.4 (`v2026.9.21`) | 17.2.0 | 3.11 | `acp` |
+| 0.22.5 (`bf0203a`) | 17.2.0 | 3.14 | `acp` |
 | Dynamically resolved latest release | npm `latest` | 3.14 | `acp` |
 | 0.22.5 at [`bf0203a`](https://github.com/NousResearch/hermes-agent/commit/bf0203a794a07aac3ff764972ab9087baa4e4f4e) | npm `latest` | 3.14 | `all` (includes `acp`) |
 
@@ -34,7 +34,7 @@ The provider wheel's native integration suite starts with `omp-acp-provider` alr
 
 ### PM-managed Git installation
 
-The PM matrix tests unmodified Hermes 0.22.5 at `bf0203a794a07aac3ff764972ab9087baa4e4f4e` and the latest stable Hermes release, resolved to a commit at run time. Both use Python 3.14 and the `acp` extra. Hermes 0.21.4 has no `pm` package or transactional plugin admission, so it remains covered by the minimum wheel/runtime lane. The PM jobs do not replace the wheel compatibility checks.
+The PM matrix tests unmodified Hermes 0.22.5 at `bf0203a794a07aac3ff764972ab9087baa4e4f4e`, the same commit as the minimum wheel/runtime lane, and the latest stable Hermes release, resolved to a commit at run time. Both use Python 3.14 and the `acp` extra. The PM jobs do not replace the wheel compatibility checks.
 
 The command shape follows the [official plugin installation guide](https://hermes-agent.nousresearch.com/docs/user-guide/features/plugins); supported flags and admission behavior are checked against the [pinned install implementation](https://github.com/NousResearch/hermes-agent/blob/bf0203a794a07aac3ff764972ab9087baa4e4f4e/hermes_cli/plugins_cmd_install.py) and [PM CLI](https://github.com/NousResearch/hermes-agent/blob/bf0203a794a07aac3ff764972ab9087baa4e4f4e/pm/cli.py), not assumed from mutable current documentation.
 
@@ -105,9 +105,8 @@ publication to either index. Follow the current
 
 The minimum versions are listed in [Requirements](../README.md#requirements).
 
-- Hermes 0.21.4 adds generic external-process provider selection and setup. Earlier direct-provider runtime support alone does not cover the model picker. Its release tag is [`v2026.9.21`](https://github.com/NousResearch/hermes-agent/releases/tag/v2026.9.21).
+- Hermes [0.22.5](https://github.com/NousResearch/hermes-agent/releases/tag/v0.22.5) is the support floor for both wheel/runtime compatibility and official PM Git installation. The minimum CI lane uses Python 3.14.
 - OMP 17.2.0 is the supported minimum and the first version that reports in-session model changes to ACP clients. The older OMP 15.7.6 release fixed activation of client-provided MCP tools ([upstream PR #1598](https://github.com/can1357/oh-my-pi/pull/1598)).
-- Hermes 0.21.4 declares Python `>=3.11,<3.14`; Hermes 0.22.x uses Python 3.14.
 - Stored URL-keyed MCP OAuth reuse through ACP is an optional feature requiring OMP 18.12.6 or later. It is not guaranteed by the package's 17.2.0 minimum and is not covered by the automated native stdio scenarios.
 
 CI runs both test suites against the minimum combination, including real stdio MCP tool execution and disabled-server precedence. See [Contributing](../CONTRIBUTING.md#native-omp-integration) for the integration command and executable override.
