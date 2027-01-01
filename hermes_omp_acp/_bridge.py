@@ -98,9 +98,16 @@ def _dump_history_body(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
-def _redact_decoded_values(value: Any, *, serialized_source: bool = False) -> Any:
-    if isinstance(value, _HistoryNumber):
-        return value
+def _mask_credential_field(value: Any) -> Any:
+    return value if value is None or value == "" else "***"
+
+
+def _redact_decoded_values(
+    value: Any, *, serialized_source: bool = False, header_pairs: bool = False,
+) -> Any:
+    if isinstance(value, _HistoryNumber) or (isinstance(value, (int, float)) and not isinstance(value, bool)):
+        number = value if isinstance(value, _HistoryNumber) else json.dumps(value)
+        return value if redact_registered_vault_values(number) == number else "***"
     if isinstance(value, str):
         # Tool arguments can contain JSON strings themselves (e.g. an HTTP body).
         if value.lstrip()[:1] in ("{", "[", '"'):
@@ -112,18 +119,29 @@ def _redact_decoded_values(value: Any, *, serialized_source: bool = False) -> An
                 has_duplicates |= len(obj) != len(pairs)
                 return obj
 
+            def decode(text: str) -> Any:
+                return json.loads(
+                    text, parse_int=_HistoryNumber, parse_float=_HistoryNumber, object_pairs_hook=collect_object,
+                )
+
             vault_safe = redact_registered_vault_values(value)
             try:
-                decoded = json.loads(
-                    vault_safe, parse_int=_HistoryNumber, parse_float=_HistoryNumber, object_pairs_hook=collect_object,
-                )
+                decoded = decode(vault_safe)
             except ValueError:
                 if vault_safe != value:
-                    # Redaction crossed JSON syntax, e.g. a registered document.
-                    # Do not forward the original or partially masked JSON.
-                    return "***"
+                    if vault_safe.lstrip()[:1] not in ("{", "[", '"'):
+                        return "***"
+                    # Raw masking can invalidate JSON (for example, by replacing
+                    # an unquoted number). Scrub the decoded values instead.
+                    try:
+                        decoded = decode(value)
+                    except ValueError:
+                        return "***"
+                    scrubbed = _redact_decoded_values(decoded, serialized_source=True, header_pairs=header_pairs)
+                    rebuilt = _dump_history_body(scrubbed)
+                    return rebuilt if redact_registered_vault_values(rebuilt) == rebuilt else "***"
             else:
-                scrubbed = _redact_decoded_values(decoded, serialized_source=True)
+                scrubbed = _redact_decoded_values(decoded, serialized_source=True, header_pairs=header_pairs)
                 # Dropped duplicate fields have not been scrubbed, even when
                 # the retained values match the parsed object.
                 if has_duplicates or scrubbed != decoded:
@@ -142,13 +160,22 @@ def _redact_decoded_values(value: Any, *, serialized_source: bool = False) -> An
         result = {}
         for key, item in value.items():
             safe_key = _redact_decoded_values(key, serialized_source=serialized_source)
-            if isinstance(key, str) and (key.casefold() in _CREDENTIAL_HEADERS or is_secret_field_name(key)):
-                result[safe_key] = item if item is None or item == "" else "***"
+            field = key.casefold() if isinstance(key, str) else ""
+            if field in _CREDENTIAL_HEADERS or is_secret_field_name(key):
+                result[safe_key] = _mask_credential_field(item)
             else:
-                result[safe_key] = _redact_decoded_values(item, serialized_source=serialized_source)
+                result[safe_key] = _redact_decoded_values(
+                    item, serialized_source=serialized_source, header_pairs=field in ("headers", "request_headers"),
+                )
         return result
     if isinstance(value, (list, tuple)):
-        return [_redact_decoded_values(item, serialized_source=serialized_source) for item in value]
+        return [
+            [_redact_decoded_values(item[0]), _mask_credential_field(item[1])]
+            if header_pairs and isinstance(item, (list, tuple)) and len(item) == 2
+            and isinstance(item[0], str) and item[0].casefold() in _CREDENTIAL_HEADERS
+            else _redact_decoded_values(item, serialized_source=serialized_source)
+            for item in value
+        ]
     return value
 
 

@@ -275,6 +275,39 @@ class TranscriptTests(unittest.TestCase):
         self.assertNotEqual(json.loads(key)["value"], fixture)
         self.assertEqual(value, "cached")
 
+    def test_header_pairs_keep_context_without_masking_unrelated_lists(self):
+        fields = [["x-api-key", "opaque-fixture"], ["Accept", "application/json"]]
+        for headers in (fields, json.dumps(fields)):
+            with self.subTest(encoded=isinstance(headers, str)):
+                prompt = format_messages_as_prompt([
+                    {"role": "assistant", "tool_calls": [_call(
+                        "id", "lookup", {"headers": headers, "labels": ["x-api-key", "external"]},
+                    )]},
+                ])
+                encoded = prompt.split("arguments=", 1)[1].splitlines()[0]
+                decoded = json.loads(json.loads(encoded))
+                safe = decoded["headers"]
+                if isinstance(safe, str):
+                    safe = json.loads(safe)
+                self.assertEqual(safe, [["x-api-key", "***"], ["Accept", "application/json"]])
+                self.assertEqual(decoded["labels"], ["x-api-key", "external"])
+
+    def test_registered_numeric_credential_is_masked_without_changing_other_numbers(self):
+        fixture = 7654321012345678
+        self.addCleanup(clear_vault_redaction_values)
+        register_vault_redaction_value(str(fixture))
+        arguments = {"value": fixture, "quantity": 10, "enabled": True}
+        for value in (arguments, json.dumps(arguments)):
+            with self.subTest(content_type=type(value).__name__):
+                prompt = format_messages_as_prompt([
+                    {"role": "assistant", "tool_calls": [_call("id", "lookup", value)]},
+                ])
+                encoded = prompt.split("arguments=", 1)[1].splitlines()[0]
+                decoded = json.loads(json.loads(encoded))
+                if isinstance(decoded, str):
+                    decoded = json.loads(decoded)
+                self.assertEqual(decoded, {"value": "***", "quantity": 10, "enabled": True})
+
     def test_malformed_history_container_keeps_message_and_latest_request(self):
         prompt = format_messages_as_prompt([
             {"role": "assistant", "content": "Earlier response", "tool_calls": 1},
