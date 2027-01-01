@@ -63,6 +63,10 @@ def format_messages_as_prompt(
     return "\n\n".join(section.strip() for section in sections if section and section.strip())
 
 
+def _history_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e")
+
+
 def _render_tool_calls(tool_calls: Any, tool_names: dict[str, str]) -> list[str]:
     """Describe prior calls as history, not as executable tool-call syntax."""
     if not isinstance(tool_calls, (list, tuple)):
@@ -78,7 +82,7 @@ def _render_tool_calls(tool_calls: Any, tool_names: dict[str, str]) -> list[str]
             return '"[unserializable historical value omitted]"'
         if redact and not isinstance(value, str):
             encoded = redact_sensitive_text(encoded, force=True)
-        return json.dumps(encoded, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e")
+        return _history_json(encoded)
 
     for call in tool_calls:
         function = call.get("function") if isinstance(call, dict) else None
@@ -106,7 +110,7 @@ def _tool_result_origin(message: dict[str, Any], tool_names: dict[str, str]) -> 
         if next(matches, None) is None:
             name = first
     origin = {key: value for key, value in (("tool_call_id", call_id), ("name", name)) if value}
-    return f" {json.dumps(origin, ensure_ascii=False)}" if origin else ""
+    return f" {_history_json(origin)}" if origin else ""
 
 
 def _render_content_part(part: Any) -> str:
