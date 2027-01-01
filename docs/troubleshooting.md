@@ -70,7 +70,7 @@ A warning such as `ACP cannot represent fields; dropping: instructions.` means t
 
 ## MCP OAuth works in OMP but not through Hermes
 
-1. Check the OMP executable/version used by the Hermes process, not just your shell. Stored URL-keyed OAuth reuse through ACP requires **OMP 18.12.6 or later**; the package minimum of 15.7.6 covers MCP tool forwarding, not this optional feature.
+1. Check the OMP executable/version used by the Hermes process, not just your shell. Stored URL-keyed OAuth reuse through ACP requires **OMP 18.12.6 or later**; the package minimum of 17.2.0 covers MCP tool forwarding, not this optional feature.
 2. Confirm the OMP profile and agent/auth storage visible to that process match the one you authorized. A named Hermes profile does not automatically select the same-named OMP profile.
 3. Confirm the forwarded server URL matches the stored credential's URL. Authorize or reauthorize through OMP's normal workflow under that OMP profile, for example with `/mcp reauth <server>` in OMP.
 4. Check whether the server definition includes an `Authorization` header, regardless of case. An explicit header disables URL-keyed OAuth fallback; if it uses `!command`, diagnose that command's result and service environment rather than expecting stored OAuth to replace it.
