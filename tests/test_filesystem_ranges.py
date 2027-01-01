@@ -149,14 +149,15 @@ class FilesystemRangeTests(unittest.TestCase):
                     await drain
                     with self.assertRaises(asyncio.CancelledError):
                         await first
-                    await queued
+                    with self.assertRaisesRegex(RequestError, "file writes have stopped"):
+                        await queued
                     self.assertEqual(writes, ["first"])
                 finally:
                     release.set()
 
         asyncio.run(exercise())
 
-    def test_close_waits_for_active_write_and_skips_queued_write(self):
+    def test_close_off_event_loop_returns_without_waiting_for_active_write(self):
         async def exercise():
             started = threading.Event()
             release = threading.Event()
@@ -184,14 +185,13 @@ class FilesystemRangeTests(unittest.TestCase):
                         content="second", path=str(self.path), session_id="fixture",
                     ))
                     await asyncio.sleep(0)
-                    closing = asyncio.create_task(asyncio.to_thread(runtime.close))
-                    self.assertTrue(await asyncio.to_thread(context.file_requests_stopped.wait, 5))
-                    self.assertFalse(closing.done())
+                    async with asyncio.timeout(2):
+                        await asyncio.to_thread(runtime.close)
+                    self.assertFalse(first.done())
                     release.set()
-                    await closing
-                    self.assertEqual(writes, ["first"])
                     await first
-                    await queued
+                    with self.assertRaisesRegex(RequestError, "file writes have stopped"):
+                        await queued
                     self.assertEqual(writes, ["first"])
                 finally:
                     release.set()
@@ -288,13 +288,49 @@ class FilesystemRangeTests(unittest.TestCase):
                         await cancel_started.wait()
                         release.set()
                         await first
-                        await queued
+                        with self.assertRaisesRegex(RequestError, "file writes have stopped"):
+                            await queued
                     self.assertEqual(writes, ["first"])
                 finally:
                     release.set()
                     finish_cancel.set()
                     with self.assertRaises(TimeoutError):
                         await request
+
+        asyncio.run(exercise())
+
+    def test_queued_read_is_rejected_after_cancellation_stops_file_requests(self):
+        async def exercise():
+            started = threading.Event()
+            release = threading.Event()
+            reads = []
+
+            def delayed_read(params, cwd):
+                reads.append(params["line"])
+                if params["line"] == 1:
+                    started.set()
+                    if not release.wait(5):
+                        raise RuntimeError("read was not released")
+                return {"content": "result"}
+
+            with patch("hermes_omp_acp._session._fs_read_text_file", side_effect=delayed_read):
+                first = asyncio.create_task(self.callbacks.read_text_file(
+                    path=str(self.path), session_id="fixture", line=1,
+                ))
+                try:
+                    self.assertTrue(await asyncio.to_thread(started.wait, 5))
+                    queued = asyncio.create_task(self.callbacks.read_text_file(
+                        path=str(self.path), session_id="fixture", line=2,
+                    ))
+                    await asyncio.sleep(0)
+                    self.callbacks.request_context.file_requests_stopped.set()
+                    release.set()
+                    self.assertEqual((await first).content, "result")
+                    with self.assertRaisesRegex(RequestError, "file reads have stopped"):
+                        await queued
+                    self.assertEqual(reads, [1])
+                finally:
+                    release.set()
 
         asyncio.run(exercise())
 

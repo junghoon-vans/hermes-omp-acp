@@ -566,7 +566,6 @@ class _RequestContext:
     cancel_task: asyncio.Task[Any] | None = None
     cancel_requested: bool = False
     file_requests_stopped: threading.Event = field(default_factory=threading.Event)
-    file_write_gate: threading.Lock = field(default_factory=threading.Lock)
 
 
 class _SessionCallbacks:
@@ -654,9 +653,12 @@ class _SessionCallbacks:
         self._ensure_file_access("fs/read_text_file")
         try:
             async with self._file_lock:
-                result = await asyncio.to_thread(
-                    _fs_read_text_file, {"path": path, "line": line, "limit": limit}, self.cwd,
-                )
+                def read_if_active() -> dict[str, str]:
+                    if self.request_context.file_requests_stopped.is_set():
+                        raise PermissionError("ACP file reads have stopped for this session.")
+                    return _fs_read_text_file({"path": path, "line": line, "limit": limit}, self.cwd)
+
+                result = await asyncio.to_thread(read_if_active)
         except Exception as exc:
             raise RequestError(-32602, str(exc)) from exc
         return ReadTextFileResponse(content=result["content"])
@@ -705,9 +707,9 @@ class _SessionCallbacks:
         try:
             async with self._file_lock:
                 def write_if_active() -> None:
-                    with self.request_context.file_write_gate:
-                        if not self.request_context.file_requests_stopped.is_set():
-                            _fs_write_text_file({"path": path, "content": content}, self.cwd)
+                    if self.request_context.file_requests_stopped.is_set():
+                        raise PermissionError("ACP file writes have stopped for this session.")
+                    _fs_write_text_file({"path": path, "content": content}, self.cwd)
 
                 worker = asyncio.create_task(asyncio.to_thread(write_if_active))
                 self._file_workers.add(worker)
@@ -895,32 +897,13 @@ class ACPRuntime:
             with suppress(RuntimeError):
                 loop.call_soon_threadsafe(self._request_cancel, context)
 
-    @staticmethod
-    def _stop_file_writes(
-        requests: tuple[tuple[asyncio.AbstractEventLoop, _RequestContext], ...],
-    ) -> None:
-        # The event was set under the active lock. A worker must check it while
-        # holding this gate, so acquiring the gate drains only already-started
-        # filesystem mutations. A synchronous hook on an event-loop thread
-        # cannot wait here; its active completions drain the workers asynchronously.
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            pass
-        else:
-            return
-        for _, request in requests:
-            with request.file_write_gate:
-                pass
-
     def cancel(self) -> None:
-        """Request cancellation; drain writes synchronously only off an event loop."""
+        """Request cancellation without waiting for writes or teardown."""
         with self._active_lock:
             requests = tuple((loop, request) for loop, _, request in self._active_tasks.values())
             for _, request in requests:
                 request.file_requests_stopped.set()
         self._schedule_cancellation(requests)
-        self._stop_file_writes(requests)
 
     async def _request(
         self, state: _SessionState, method: str, awaitable: Coroutine[Any, Any, Any],
@@ -1325,7 +1308,7 @@ class ACPRuntime:
         raise failure
 
     def close(self) -> None:
-        """Request shutdown; drain writes synchronously only off an event loop."""
+        """Request shutdown without waiting for writes or teardown."""
         with self._active_lock:
             self._generation += 1
             requests = tuple((loop, request) for loop, _, request in self._active_tasks.values())
@@ -1333,4 +1316,3 @@ class ACPRuntime:
                 request.file_requests_stopped.set()
             self._is_closed = True
         self._schedule_cancellation(requests)
-        self._stop_file_writes(requests)

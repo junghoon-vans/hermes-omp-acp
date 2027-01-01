@@ -86,14 +86,15 @@ def _render_tool_calls(tool_calls: Any, tool_names: dict[str, str]) -> list[str]
 
 def _tool_result_origin(message: dict[str, Any], tool_names: dict[str, str]) -> str:
     call_id = str(message.get("tool_call_id") or "")
-    name = tool_names.get(call_id)
-    if not name:
-        normalized_id = call_id.split("|", 1)[0].strip()
-        name = next(
-            (value for key, value in tool_names.items() if key.split("|", 1)[0].strip() == normalized_id),
-            "",
+    name = tool_names.get(call_id) or str(message.get("name") or "")
+    if not name and (normalized_id := call_id.split("|", 1)[0].strip()):
+        matches = (
+            value for key, value in tool_names.items()
+            if key.split("|", 1)[0].strip() == normalized_id
         )
-    name = name or str(message.get("name") or "")
+        first = next(matches, "")
+        if next(matches, None) is None:
+            name = first
     origin = {key: value for key, value in (("tool_call_id", call_id), ("name", name)) if value}
     return f" {json.dumps(origin, ensure_ascii=False)}" if origin else ""
 
