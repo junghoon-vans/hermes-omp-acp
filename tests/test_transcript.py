@@ -100,6 +100,19 @@ class TranscriptTests(unittest.TestCase):
                 self.assertNotEqual(decoded["items"][0]["value"], fixture)
                 self.assertEqual(decoded["path"], "visible.txt")
 
+    def test_json_escaped_unregistered_credential_is_redacted(self):
+        fixture = "sk-fixture-credential-for-tests-0123456789"
+        escaped = "".join(f"\\u{ord(char):04x}" for char in fixture)
+        prompt = format_messages_as_prompt([
+            {"role": "assistant", "tool_calls": [_call(
+                "id", "lookup", f'{{"value":"{escaped}","path":"visible.txt"}}',
+            )]},
+        ])
+        encoded = prompt.split("arguments=", 1)[1].splitlines()[0]
+        decoded = json.loads(json.loads(json.loads(encoded)))
+        self.assertNotEqual(decoded["value"], fixture)
+        self.assertEqual(decoded["path"], "visible.txt")
+
     def test_malformed_history_container_keeps_message_and_latest_request(self):
         prompt = format_messages_as_prompt([
             {"role": "assistant", "content": "Earlier response", "tool_calls": 1},

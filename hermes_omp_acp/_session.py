@@ -12,7 +12,9 @@ import stat
 import tempfile
 import threading
 from collections.abc import AsyncGenerator, Coroutine, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
+from contextvars import copy_context
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
@@ -57,6 +59,12 @@ _PROCESS_REAP_TIMEOUT = 1.0
 _MANAGER_SETTLE_TIMEOUT = 0.5
 _CANCEL_SEND_TIMEOUT = 0.25
 _CANCEL_CONFIRM_TIMEOUT = 0.5
+# Session admission must not queue behind file callbacks already blocked in I/O.
+_WORKSPACE_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="hermes-omp-workspace")
+
+
+def _resolve_session_workspace() -> str:
+    return str(resolve_agent_cwd().resolve())
 
 
 async def _terminate_and_reap(process: asyncio.subprocess.Process) -> None:
@@ -1182,13 +1190,15 @@ class ACPRuntime:
         callbacks: _SessionCallbacks | None = None
         try:
             try:
-                # Hermes caches clients across sessions. to_thread preserves the
-                # session ContextVars and keeps slow workspace validation off-loop.
+                # Hermes caches clients across sessions; resolve the current workspace
+                # with its session ContextVars, separately from file callback workers.
                 cwd = self._acp_cwd
                 if cwd is None:
                     request_context.resolving_workspace = True
                     try:
-                        cwd = await asyncio.to_thread(lambda: str(resolve_agent_cwd().resolve()))
+                        cwd = await asyncio.get_running_loop().run_in_executor(
+                            _WORKSPACE_EXECUTOR, copy_context().run, _resolve_session_workspace,
+                        )
                     finally:
                         request_context.resolving_workspace = False
                 callbacks = _SessionCallbacks(

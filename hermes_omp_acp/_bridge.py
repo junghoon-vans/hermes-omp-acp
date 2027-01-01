@@ -11,7 +11,7 @@ from agent.acp_openai_bridge import (
     extract_tool_calls_from_text,
     render_tool_bridge_sections,
 )
-from agent.redact import redact_registered_vault_values, redact_sensitive_text
+from agent.redact import redact_sensitive_text
 
 from .errors import ACPCancelledError, ACPError
 
@@ -76,16 +76,13 @@ def _history_json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e")
 
 
-def _redact_unescaped_vault_values(value: Any) -> Any:
+def _redact_decoded_values(value: Any) -> Any:
     if isinstance(value, str):
-        return redact_registered_vault_values(value)
+        return redact_sensitive_text(value, force=True)
     if isinstance(value, dict):
-        return {
-            _redact_unescaped_vault_values(key): _redact_unescaped_vault_values(item)
-            for key, item in value.items()
-        }
+        return {_redact_decoded_values(key): _redact_decoded_values(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
-        return [_redact_unescaped_vault_values(item) for item in value]
+        return [_redact_decoded_values(item) for item in value]
     return value
 
 
@@ -103,12 +100,12 @@ def _render_tool_calls(tool_calls: Any, tool_names: dict[str, str]) -> list[str]
                 except ValueError:
                     pass
                 else:
-                    scrubbed = _redact_unescaped_vault_values(decoded)
+                    scrubbed = _redact_decoded_values(decoded)
                     if scrubbed != decoded:
                         value = json.dumps(scrubbed, ensure_ascii=False)
                 value = redact_sensitive_text(value, force=True)
             elif redact:
-                value = _redact_unescaped_vault_values(value)
+                value = _redact_decoded_values(value)
             encoded = json.dumps(value, ensure_ascii=False)
         except (TypeError, ValueError, RecursionError):
             return '"[unserializable historical value omitted]"'

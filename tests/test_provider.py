@@ -142,27 +142,39 @@ class ProviderTests(unittest.TestCase):
                     reset_session_cwd(token)
                 self.assertTrue((workspace / "prompt-executed").exists())
 
-    def test_async_cancel_interrupts_workspace_lookup_before_launch(self):
+    def test_workspace_lookup_is_cancellable_with_busy_file_executor(self):
         async def exercise():
             loop = asyncio.get_running_loop()
-            started = asyncio.Event()
+            loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+            file_work_started = asyncio.Event()
+            lookup_started = asyncio.Event()
             release = threading.Event()
             runtime = ACPRuntime(command="must-not-start", args=[])
 
-            def resolve():
+            def block_worker(started):
                 loop.call_soon_threadsafe(started.set)
-                release.wait(2)
+                release.wait(5)
+
+            def resolve():
+                block_worker(lookup_started)
                 return self.home
 
-            with patch("hermes_omp_acp._session.resolve_agent_cwd", side_effect=resolve):
-                request = asyncio.create_task(runtime.run("Work", None, 5))
-                try:
-                    await asyncio.wait_for(started.wait(), 1)
+            blocked_file = loop.run_in_executor(None, block_worker, file_work_started)
+            request = None
+            try:
+                await asyncio.wait_for(file_work_started.wait(), 2)
+                with patch("hermes_omp_acp._session.resolve_agent_cwd", side_effect=resolve):
+                    request = asyncio.create_task(runtime.run("Work", None, 5))
+                    await asyncio.wait_for(lookup_started.wait(), 2)
                     runtime.cancel()
                     with self.assertRaises(ACPCancelledError):
-                        await asyncio.wait_for(request, 1)
-                finally:
-                    release.set()
+                        await asyncio.wait_for(request, 2)
+            finally:
+                release.set()
+                await blocked_file
+                if request is not None:
+                    request.cancel()
+                    await asyncio.gather(request, return_exceptions=True)
 
         asyncio.run(exercise())
 
