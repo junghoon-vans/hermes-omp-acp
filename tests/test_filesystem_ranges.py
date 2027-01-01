@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from acp.exceptions import RequestError
 from agent.redact import redact_sensitive_text
-from hermes_omp_acp._session import ACPRuntime, _RequestContext, _SessionCallbacks
+from hermes_omp_acp._session import ACPRuntime, _RequestContext, _SessionCallbacks, _regular_file_opener
 
 
 class FilesystemRangeTests(unittest.TestCase):
@@ -146,6 +146,48 @@ class FilesystemRangeTests(unittest.TestCase):
         with patch("hermes_omp_acp._session._ensure_path_within_cwd", side_effect=resolve):
             asyncio.run(exercise())
         self.assertEqual(self.path.read_text(encoding="utf-8"), "original")
+
+    def test_concurrent_sessions_cannot_interleave_truncating_writes(self):
+        first_opened = threading.Event()
+        second_opened = threading.Event()
+        release_first = threading.Event()
+        release_second = threading.Event()
+        second = _SessionCallbacks(str(self.root), allow_file_requests=True, request_context=_RequestContext())
+
+        def delayed_open(path, flags):
+            fd = _regular_file_opener(path, flags)
+            opened, release = (
+                (second_opened, release_second) if first_opened.is_set() else (first_opened, release_first)
+            )
+            opened.set()
+            if not release.wait(5):
+                os.close(fd)
+                raise TimeoutError("write opener was not released")
+            return fd
+
+        async def exercise():
+            first = asyncio.create_task(self.callbacks.write_text_file(
+                content="long payload", path=str(self.path), session_id="first",
+            ))
+            other = None
+            try:
+                self.assertTrue(await asyncio.to_thread(first_opened.wait, 2))
+                other = asyncio.create_task(second.write_text_file(
+                    content="short", path=str(self.path), session_id="second",
+                ))
+                await asyncio.to_thread(second_opened.wait, 0.2)
+                release_first.set()
+                await first
+                release_second.set()
+                await other
+            finally:
+                release_first.set()
+                release_second.set()
+                await asyncio.gather(*(task for task in (first, other) if task is not None), return_exceptions=True)
+
+        with patch("hermes_omp_acp._session._regular_file_opener", side_effect=delayed_open):
+            asyncio.run(exercise())
+        self.assertEqual(self.path.read_text(encoding="utf-8"), "short")
 
     def test_cancelled_write_is_drained_and_queued_write_cannot_mutate(self):
         async def exercise():

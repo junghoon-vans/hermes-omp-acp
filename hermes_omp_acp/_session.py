@@ -61,6 +61,8 @@ _CANCEL_SEND_TIMEOUT = 0.25
 _CANCEL_CONFIRM_TIMEOUT = 0.5
 # Session admission must not queue behind file callbacks already blocked in I/O.
 _WORKSPACE_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="hermes-omp-workspace")
+# Stripe by resolved path to serialize competing writes without retaining paths.
+_WRITE_PATH_LOCKS = tuple(threading.Lock() for _ in range(64))
 
 
 def _resolve_session_workspace() -> str:
@@ -499,10 +501,12 @@ def _fs_write_text_file(params: Mapping[str, Any], cwd: str, *, begin_mutation: 
         raise PermissionError(
             f"Write denied: '{path}' requires interactive approval and cannot be written through the ACP file bridge."
         )
-    begin_mutation()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8", opener=_regular_file_opener) as stream:
-        stream.write(str(params.get("content") or ""))
+    lock = _WRITE_PATH_LOCKS[hash(os.path.normcase(path)) % len(_WRITE_PATH_LOCKS)]
+    with lock:
+        begin_mutation()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w", encoding="utf-8", opener=_regular_file_opener) as stream:
+            stream.write(str(params.get("content") or ""))
 
 
 class _StderrDiagnostics:

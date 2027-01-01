@@ -85,9 +85,9 @@ def _redact_decoded_values(value: Any) -> Any:
             except ValueError:
                 pass
             else:
-                scrubbed = _redact_decoded_values(decoded)
-                if scrubbed != decoded:
-                    value = json.dumps(scrubbed, ensure_ascii=False)
+                # Re-render even unchanged values: the parser discards duplicate
+                # object fields, so the original text may contain unexamined data.
+                value = json.dumps(_redact_decoded_values(decoded), ensure_ascii=False)
         return redact_sensitive_text(value, force=True)
     if isinstance(value, dict):
         return {_redact_decoded_values(key): _redact_decoded_values(item) for key, item in value.items()}

@@ -138,6 +138,17 @@ class TranscriptTests(unittest.TestCase):
                 self.assertNotEqual(decoded["value"], fixture)
                 self.assertEqual(decoded["path"], "visible.txt")
 
+    def test_duplicate_json_fields_do_not_preserve_unexamined_history(self):
+        fixture = "sk-fixture-credential-for-tests-0123456789"
+        escaped = "".join(f"\\u{ord(char):04x}" for char in fixture)
+        body = f'{{"value":"{escaped}","value":"visible"}}'
+        prompt = format_messages_as_prompt([
+            {"role": "assistant", "tool_calls": [_call("id", "lookup", json.dumps({"body": body}))]},
+        ])
+        encoded = prompt.split("arguments=", 1)[1].splitlines()[0]
+        decoded = json.loads(json.loads(json.loads(encoded)))
+        self.assertEqual(json.loads(decoded["body"], object_pairs_hook=list), [("value", "visible")])
+
     def test_malformed_history_container_keeps_message_and_latest_request(self):
         prompt = format_messages_as_prompt([
             {"role": "assistant", "content": "Earlier response", "tool_calls": 1},
