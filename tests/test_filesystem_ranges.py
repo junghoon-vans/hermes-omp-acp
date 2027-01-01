@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from acp.exceptions import RequestError
 from agent.redact import redact_sensitive_text
-from hermes_omp_acp._session import ACPRuntime, _RequestContext, _SessionCallbacks, _regular_file_opener
+from hermes_omp_acp._session import ACPRuntime, _RequestContext, _SessionCallbacks
 
 
 class FilesystemRangeTests(unittest.TestCase):
@@ -147,23 +147,26 @@ class FilesystemRangeTests(unittest.TestCase):
             asyncio.run(exercise())
         self.assertEqual(self.path.read_text(encoding="utf-8"), "original")
 
-    def test_concurrent_sessions_cannot_interleave_truncating_writes(self):
+    def test_concurrent_sessions_cannot_interleave_writes_through_hard_links(self):
+        self.path.write_text("original", encoding="utf-8")
+        alias = self.root / "alias.txt"
+        os.link(self.path, alias)
         first_opened = threading.Event()
         second_opened = threading.Event()
         release_first = threading.Event()
         release_second = threading.Event()
         second = _SessionCallbacks(str(self.root), allow_file_requests=True, request_context=_RequestContext())
 
-        def delayed_open(path, flags):
-            fd = _regular_file_opener(path, flags)
+        truncate = os.ftruncate
+
+        def delayed_truncate(fd, length):
+            truncate(fd, length)
             opened, release = (
                 (second_opened, release_second) if first_opened.is_set() else (first_opened, release_first)
             )
             opened.set()
             if not release.wait(5):
-                os.close(fd)
-                raise TimeoutError("write opener was not released")
-            return fd
+                raise TimeoutError("write truncation was not released")
 
         async def exercise():
             first = asyncio.create_task(self.callbacks.write_text_file(
@@ -173,7 +176,7 @@ class FilesystemRangeTests(unittest.TestCase):
             try:
                 self.assertTrue(await asyncio.to_thread(first_opened.wait, 2))
                 other = asyncio.create_task(second.write_text_file(
-                    content="short", path=str(self.path), session_id="second",
+                    content="short", path=str(alias), session_id="second",
                 ))
                 await asyncio.to_thread(second_opened.wait, 0.2)
                 release_first.set()
@@ -185,7 +188,7 @@ class FilesystemRangeTests(unittest.TestCase):
                 release_second.set()
                 await asyncio.gather(*(task for task in (first, other) if task is not None), return_exceptions=True)
 
-        with patch("hermes_omp_acp._session._regular_file_opener", side_effect=delayed_open):
+        with patch("hermes_omp_acp._session.os.ftruncate", side_effect=delayed_truncate):
             asyncio.run(exercise())
         self.assertEqual(self.path.read_text(encoding="utf-8"), "short")
 
