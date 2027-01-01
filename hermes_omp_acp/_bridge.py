@@ -169,13 +169,17 @@ def _redact_decoded_values(
                 )
         return result
     if isinstance(value, (list, tuple)):
-        return [
-            [_redact_decoded_values(item[0]), _mask_credential_field(item[1])]
-            if header_pairs and isinstance(item, (list, tuple)) and len(item) == 2
-            and isinstance(item[0], str) and item[0].casefold() in _CREDENTIAL_HEADERS
-            else _redact_decoded_values(item, serialized_source=serialized_source)
-            for item in value
-        ]
+        items = []
+        for item in value:
+            if header_pairs:
+                if isinstance(item, dict) and isinstance(name := item.get("name"), str):
+                    if name.casefold() in _CREDENTIAL_HEADERS and "value" in item:
+                        item = {**item, "value": _mask_credential_field(item["value"])}
+                elif (isinstance(item, (list, tuple)) and len(item) == 2
+                        and isinstance(item[0], str) and item[0].casefold() in _CREDENTIAL_HEADERS):
+                    item = [item[0], _mask_credential_field(item[1])]
+            items.append(_redact_decoded_values(item, serialized_source=serialized_source))
+        return items
     return value
 
 

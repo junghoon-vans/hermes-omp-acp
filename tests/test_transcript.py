@@ -276,7 +276,12 @@ class TranscriptTests(unittest.TestCase):
         self.assertEqual(value, "cached")
 
     def test_header_pairs_keep_context_without_masking_unrelated_lists(self):
-        fields = [["x-api-key", "opaque-fixture"], ["Accept", "application/json"]]
+        fields = [
+            ["x-api-key", "opaque-fixture"],
+            ["Accept", "application/json"],
+            {"name": "Proxy-Authorization", "value": "opaque-fixture"},
+            {"name": "Accept-Language", "value": "ko"},
+        ]
         for headers in (fields, json.dumps(fields)):
             with self.subTest(encoded=isinstance(headers, str)):
                 prompt = format_messages_as_prompt([
@@ -289,7 +294,12 @@ class TranscriptTests(unittest.TestCase):
                 safe = decoded["headers"]
                 if isinstance(safe, str):
                     safe = json.loads(safe)
-                self.assertEqual(safe, [["x-api-key", "***"], ["Accept", "application/json"]])
+                self.assertEqual(safe, [
+                    ["x-api-key", "***"],
+                    ["Accept", "application/json"],
+                    {"name": "Proxy-Authorization", "value": "***"},
+                    {"name": "Accept-Language", "value": "ko"},
+                ])
                 self.assertEqual(decoded["labels"], ["x-api-key", "external"])
 
     def test_registered_numeric_credential_is_masked_without_changing_other_numbers(self):

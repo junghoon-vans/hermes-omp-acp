@@ -14,7 +14,7 @@ import threading
 from _thread import LockType
 from collections.abc import AsyncGenerator, Callable, Coroutine, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager, contextmanager, suppress
+from contextlib import ExitStack, asynccontextmanager, contextmanager, suppress
 from contextvars import copy_context
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -70,7 +70,7 @@ class _FileContentLock:
     users: int = 0
 
 
-_FILE_CONTENT_LOCKS: dict[tuple[int, int], _FileContentLock] = {}
+_FILE_CONTENT_LOCKS: dict[tuple[int, int] | Path, _FileContentLock] = {}
 _FILE_CONTENT_LOCKS_GUARD = threading.Lock()
 _FILE_LOCK_CANCEL_POLL = 0.05
 _FILE_OPEN_FLAGS = getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
@@ -78,9 +78,8 @@ _FILE_OPEN_FLAGS = getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
 
 @contextmanager
 def _lock_file_contents(
-    info: os.stat_result, stopped: threading.Event, *, admitted: bool = False,
+    key: tuple[int, int] | Path, stopped: threading.Event, *, admitted: bool = False,
 ) -> Iterator[None]:
-    key = (info.st_dev, info.st_ino)
     with _FILE_CONTENT_LOCKS_GUARD:
         entry = _FILE_CONTENT_LOCKS.get(key)
         if entry is None:
@@ -512,10 +511,12 @@ def _fs_read_text_file(
     start = line - 1 if isinstance(line, int) and line > 1 else 0
     count = limit if isinstance(limit, int) and limit > 0 else None
     try:
-        descriptor = os.open(path, os.O_RDONLY | _FILE_OPEN_FLAGS)
+        # A creator holds this path gate until the new inode is locked.
+        with _lock_file_contents(path, stopped):
+            descriptor = os.open(path, os.O_RDONLY | _FILE_OPEN_FLAGS)
         try:
             info = _regular_file_stat(descriptor, path)
-            with _lock_file_contents(info, stopped), os.fdopen(
+            with _lock_file_contents((info.st_dev, info.st_ino), stopped), os.fdopen(
                 descriptor, encoding="utf-8-sig", closefd=False,
             ) as stream:
                 if start or count is not None:
@@ -554,34 +555,38 @@ def _fs_write_text_file(
         )
     flags = os.O_WRONLY | _FILE_OPEN_FLAGS
     mutation_admitted = False
-    try:
-        descriptor = os.open(path, flags)
-    except FileNotFoundError:
-        end_mutation = begin_mutation()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        end_mutation()
-        end_mutation = begin_mutation()
+    with ExitStack() as creation:
         try:
-            descriptor = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o666)
-        except FileExistsError:
-            # Another writer created the file. The completed directory work
-            # does not admit a later overwrite, which may have to wait.
-            end_mutation()
             descriptor = os.open(path, flags)
-        else:
-            mutation_admitted = True
-    try:
-        info = _regular_file_stat(descriptor, path)
-        with _lock_file_contents(info, stopped, admitted=mutation_admitted):
-            if not os.path.samestat(info, path.stat(follow_symlinks=False)):
-                raise OSError(f"Path '{path}' changed while waiting to write.")
-            if not mutation_admitted:
-                begin_mutation()
-            os.ftruncate(descriptor, 0)
-            with os.fdopen(descriptor, "w", encoding="utf-8", closefd=False) as stream:
-                stream.write(str(params.get("content") or ""))
-    finally:
-        os.close(descriptor)
+        except FileNotFoundError:
+            creation.enter_context(_lock_file_contents(path, stopped))
+            end_mutation = begin_mutation()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            end_mutation()
+            end_mutation = begin_mutation()
+            try:
+                descriptor = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o666)
+            except FileExistsError:
+                # We did not create the file. Release the path gate before
+                # waiting for the inode and recheck cancellation before writing.
+                end_mutation()
+                creation.close()
+                descriptor = os.open(path, flags)
+            else:
+                mutation_admitted = True
+        try:
+            info = _regular_file_stat(descriptor, path)
+            with _lock_file_contents((info.st_dev, info.st_ino), stopped, admitted=mutation_admitted):
+                creation.close()
+                if not os.path.samestat(info, path.stat(follow_symlinks=False)):
+                    raise OSError(f"Path '{path}' changed while waiting to write.")
+                if not mutation_admitted:
+                    begin_mutation()
+                os.ftruncate(descriptor, 0)
+                with os.fdopen(descriptor, "w", encoding="utf-8", closefd=False) as stream:
+                    stream.write(str(params.get("content") or ""))
+        finally:
+            os.close(descriptor)
 
 
 class _StderrDiagnostics:

@@ -751,6 +751,45 @@ class FilesystemRangeTests(unittest.TestCase):
             asyncio.run(exercise())
         self.assertEqual(self.path.read_text(encoding="utf-8"), "complete")
 
+    def test_read_waits_for_new_file_to_be_written_after_exclusive_open(self):
+        created = threading.Event()
+        read_opened = threading.Event()
+        release = threading.Event()
+        open_file = os.open
+        target = self.path.resolve()
+        reader = _SessionCallbacks(str(self.root), allow_file_requests=True, request_context=_RequestContext())
+
+        def delay_after_create(path, flags, *args, **kwargs):
+            descriptor = open_file(path, flags, *args, **kwargs)
+            if Path(path) == target:
+                if flags & os.O_EXCL:
+                    created.set()
+                    if not release.wait(5):
+                        os.close(descriptor)
+                        raise TimeoutError("creation was not released")
+                elif flags & os.O_ACCMODE == os.O_RDONLY:
+                    read_opened.set()
+            return descriptor
+
+        async def exercise():
+            writer = asyncio.create_task(self.callbacks.write_text_file(
+                content="initial contents", path=str(self.path), session_id="writer",
+            ))
+            read = None
+            try:
+                self.assertTrue(await asyncio.to_thread(created.wait, 2))
+                read = asyncio.create_task(reader.read_text_file(path=str(self.path), session_id="reader"))
+                self.assertFalse(await asyncio.to_thread(read_opened.wait, 0.2))
+                release.set()
+                await writer
+                self.assertEqual((await read).content, "initial contents")
+            finally:
+                release.set()
+                await asyncio.gather(*(task for task in (writer, read) if task is not None), return_exceptions=True)
+
+        with patch("hermes_omp_acp._session.os.open", side_effect=delay_after_create):
+            asyncio.run(exercise())
+
     def test_read_through_hard_link_waits_for_truncated_writer(self):
         self.path.write_text("old", encoding="utf-8")
         alias = self.root.resolve() / "alias.txt"
