@@ -81,7 +81,7 @@ class ModelWireOrderTests(unittest.IsolatedAsyncioTestCase):
                     task = asyncio.create_task(runtime.run("hello", "fixture/model", 30))
                     try:
                         if affected:
-                            await started.wait()
+                            await asyncio.wait_for(started.wait(), 2)
                             self.assertEqual(methods, ["session/bootstrap"])
                             callbacks.observe(frame(StreamDirection.INCOMING, method="session/update", params={
                                 "sessionId": "other", "update": {"sessionUpdate": "available_commands_update"},
@@ -94,7 +94,7 @@ class ModelWireOrderTests(unittest.IsolatedAsyncioTestCase):
                     finally:
                         if not task.done():
                             task.cancel()
-                            await asyncio.gather(task, return_exceptions=True)
+                        await asyncio.gather(task, return_exceptions=True)
                 self.assertEqual(methods, (["session/bootstrap"] if affected else []) + [
                     "session/set_model", "session/prompt",
                 ])
