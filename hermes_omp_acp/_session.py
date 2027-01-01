@@ -664,12 +664,15 @@ class _SessionCallbacks:
         """Latch the first switch away from the selected model, even if OMP reverts it."""
         context = self.request_context
         if (not self.selection_accepted or self.model_tracking_done
-                or (context.deadline is not None and context.deadline.expired())
                 or self.expected_model is None or context.model_mismatch is not None):
             return
         current = (_model_config_option(update) or {}).get("currentValue")
         if current is None or current == self.expected_model:
             return
+        if (deadline := context.deadline) is not None:
+            when = deadline.when()
+            if deadline.expired() or (when is not None and asyncio.get_running_loop().time() >= when):
+                return
         dispatched = context.prompt_dispatched is True
         timing = "during the prompt" if dispatched else "before the prompt"
         context.model_mismatch = ACPError(

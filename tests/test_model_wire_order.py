@@ -312,6 +312,17 @@ class ModelWireOrderTests(unittest.IsolatedAsyncioTestCase):
     async def test_deadline_while_selection_write_drains_preserves_later_switch(self):
         await self._assert_deadline_preserves_mismatch("selection-drain")
 
+    async def test_switch_after_deadline_before_timeout_callback_is_ignored(self):
+        self.select()
+        with self.assertRaises(TimeoutError):
+            async with asyncio.timeout(None) as deadline:
+                self.context.deadline = deadline
+                deadline.reschedule(asyncio.get_running_loop().time())
+                self.assertFalse(deadline.expired())
+                self.callbacks.observe(update("replacement"))
+                self.assertIsNone(self.context.model_mismatch)
+                await asyncio.Event().wait()
+
     async def test_switch_after_deadline_callback_before_cleanup_is_ignored(self):
         self.select()
         with self.assertRaises(TimeoutError):
@@ -367,12 +378,12 @@ class ModelWireOrderTests(unittest.IsolatedAsyncioTestCase):
 
             async def prompt(**_):
                 request_context.prompt_dispatched = True
-                if phase == "before-waiter":
-                    deadline.reschedule(asyncio.get_running_loop().time())
                 if phase not in ("after-deadline", "after-cleanup"):
                     callbacks.observe(update("replacement"))
                 elif phase == "after-deadline":
                     stopping.set()
+                if phase == "before-waiter":
+                    deadline.reschedule(asyncio.get_running_loop().time())
                 if phase not in ("cleanup", "after-cleanup"):
                     await stall()
 
@@ -386,8 +397,8 @@ class ModelWireOrderTests(unittest.IsolatedAsyncioTestCase):
             async def drain():
                 callbacks.observe(frame(StreamDirection.INCOMING, id=1, result={}))
                 if phase == "selection-drain":
-                    deadline.reschedule(asyncio.get_running_loop().time())
                     callbacks.observe(update("replacement"))
+                    deadline.reschedule(asyncio.get_running_loop().time())
                     stopping.set()
                     await stall()
 
