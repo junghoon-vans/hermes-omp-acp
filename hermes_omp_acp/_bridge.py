@@ -78,7 +78,7 @@ def _history_json(value: Any) -> str:
 
 _CREDENTIAL_HEADERS = frozenset((
     "authorization", "proxy-authorization", "api-key", "apikey", "x-api-key",
-    "x-goog-api-key", "x-api-token", "x-auth-token", "x-access-token",
+    "x-goog-api-key", "x-api-token", "x-auth-token", "x-access-token", "cookie", "set-cookie",
 ))
 
 

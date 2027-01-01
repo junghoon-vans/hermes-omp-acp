@@ -853,9 +853,9 @@ class _SessionCallbacks:
 
     def _cancel_unstarted_write(self, worker: asyncio.Task[None]) -> bool:
         with self._write_start_lock:
+            self.request_context.file_requests_stopped.set()
             if self._write_started:
                 return False
-            self.request_context.file_requests_stopped.set()
         worker.cancel()
         return True
 

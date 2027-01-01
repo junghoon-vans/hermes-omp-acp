@@ -279,7 +279,9 @@ class TranscriptTests(unittest.TestCase):
         fields = [
             ["x-api-key", "opaque-fixture"],
             ["Accept", "application/json"],
+            ["Cookie", "sid=fixture"],
             {"name": "Proxy-Authorization", "value": "opaque-fixture"},
+            {"name": "Set-Cookie", "value": "sid=fixture; HttpOnly"},
             {"name": "Accept-Language", "value": "ko"},
         ]
         for headers in (fields, json.dumps(fields)):
@@ -297,7 +299,9 @@ class TranscriptTests(unittest.TestCase):
                 self.assertEqual(safe, [
                     ["x-api-key", "***"],
                     ["Accept", "application/json"],
+                    ["Cookie", "***"],
                     {"name": "Proxy-Authorization", "value": "***"},
+                    {"name": "Set-Cookie", "value": "***"},
                     {"name": "Accept-Language", "value": "ko"},
                 ])
                 self.assertEqual(decoded["labels"], ["x-api-key", "external"])

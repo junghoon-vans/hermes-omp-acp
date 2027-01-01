@@ -708,10 +708,12 @@ class FilesystemRangeTests(unittest.TestCase):
             ))
             try:
                 self.assertTrue(await asyncio.to_thread(made_directory.wait, 2))
-                self.callbacks.request_context.file_requests_stopped.set()
+                request.cancel()
+                await asyncio.sleep(0)
+                self.assertFalse(request.done())
             finally:
                 release.set()
-            with self.assertRaisesRegex(RequestError, "file writes have stopped"):
+            with self.assertRaises(asyncio.CancelledError):
                 await request
 
         with patch.object(Path, "mkdir", delayed_mkdir):
