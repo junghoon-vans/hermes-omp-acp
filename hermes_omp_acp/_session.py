@@ -946,7 +946,6 @@ class ACPRuntime:
                 if method == "session/prompt" and context.prompt_dispatched is True and not response_task.done():
                     # Stop the replacement model before it does more work.
                     stopping_replacement = True
-                    context.mismatch_during_cancel = state.callbacks.model_switch_error(method, "during the prompt")
                     await self._notify_prompt_cancel(context)
                 if context.cancel_requested:
                     raise ACPCancelledError(
@@ -980,8 +979,14 @@ class ACPRuntime:
             await _wait_for_stderr(state.stderr_task)
             raise _process_exit_error(state.process, state.stderr_tail)
         except asyncio.CancelledError as exc:
+            if state.callbacks.replacement_model is not None and not context.cancel_requested:
+                dispatched = method == "session/prompt" and context.prompt_dispatched is True
+                context.prompt_dispatched = dispatched
+                timing = "during the prompt" if dispatched else "before the prompt"
+                context.mismatch_during_cancel = state.callbacks.model_switch_error(method, timing)
             if (method == "session/prompt" and not context.cancel_requested
-                    and not stopping_replacement and not response_task.done()):
+                    and not stopping_replacement and not response_task.done()
+                    and (context.mismatch_during_cancel is None or context.prompt_dispatched)):
                 # Native task cancellation and the request deadline are local
                 # to this session. Notify its peer before abandoning the turn,
                 # without changing the caller's cancellation/timeout exception.

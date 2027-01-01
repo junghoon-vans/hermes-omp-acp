@@ -228,8 +228,15 @@ class ModelWireOrderTests(unittest.IsolatedAsyncioTestCase):
             await task
 
     async def test_deadline_during_replacement_stop_preserves_known_mismatch(self):
+        await self._assert_deadline_preserves_mismatch(expire_before_waiter=False)
+
+    async def test_deadline_before_waiter_resumes_preserves_latched_mismatch(self):
+        await self._assert_deadline_preserves_mismatch(expire_before_waiter=True)
+
+    async def _assert_deadline_preserves_mismatch(self, *, expire_before_waiter):
         runtime = ACPRuntime(command="unused", args=[])
         stopping = asyncio.Event()
+        deadline = asyncio.timeout(None)
 
         async def stall():
             await asyncio.Event().wait()
@@ -243,12 +250,15 @@ class ModelWireOrderTests(unittest.IsolatedAsyncioTestCase):
 
             async def prompt(**_):
                 request_context.prompt_dispatched = True
+                if expire_before_waiter:
+                    deadline.reschedule(asyncio.get_running_loop().time())
                 callbacks.observe(update("replacement"))
                 await stall()
 
             async def cancel(_session_id):
                 stopping.set()
-                await stall()
+                if not expire_before_waiter:
+                    await stall()
 
             request_context.connection = SimpleNamespace(prompt=prompt, cancel=cancel)
             yield SimpleNamespace(
@@ -258,7 +268,6 @@ class ModelWireOrderTests(unittest.IsolatedAsyncioTestCase):
                 connection=request_context.connection, session={"sessionId": "fixture"},
             )
 
-        deadline = asyncio.timeout(None)
         with (
             patch.object(runtime, "_session", side_effect=session),
             patch("hermes_omp_acp._session.asyncio.timeout", return_value=deadline),
@@ -266,7 +275,10 @@ class ModelWireOrderTests(unittest.IsolatedAsyncioTestCase):
             run = asyncio.create_task(runtime.run("hello", None, 30))
             try:
                 await asyncio.wait_for(stopping.wait(), 2)
-                deadline.reschedule(asyncio.get_running_loop().time())
+                if expire_before_waiter:
+                    self.assertTrue(deadline.expired())
+                else:
+                    deadline.reschedule(asyncio.get_running_loop().time())
                 with self.assertRaisesRegex(ACPError, "switched to 'replacement'.*'fixture/model'"):
                     await run
             finally:
