@@ -526,7 +526,9 @@ def _fs_read_text_file(params: Mapping[str, Any], cwd: str) -> dict[str, str]:
     return {"content": content}
 
 
-def _fs_write_text_file(params: Mapping[str, Any], cwd: str, *, begin_mutation: Callable[[], None]) -> None:
+def _fs_write_text_file(
+    params: Mapping[str, Any], cwd: str, *, begin_mutation: Callable[[], Callable[[], None]],
+) -> None:
     path = _ensure_path_within_cwd(str(params.get("path") or ""), cwd, verb="Write")
     if denied := get_write_denied_error(str(path)):
         raise PermissionError(denied)
@@ -539,10 +541,17 @@ def _fs_write_text_file(params: Mapping[str, Any], cwd: str, *, begin_mutation: 
     try:
         descriptor = os.open(path, flags)
     except FileNotFoundError:
-        begin_mutation()
-        mutation_admitted = True
+        end_mutation = begin_mutation()
         path.parent.mkdir(parents=True, exist_ok=True)
-        descriptor = os.open(path, flags | os.O_CREAT, 0o666)
+        try:
+            descriptor = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o666)
+        except FileExistsError:
+            # Another writer created the file. The completed directory work
+            # does not admit a later overwrite, which may have to wait.
+            end_mutation()
+            descriptor = os.open(path, flags)
+        else:
+            mutation_admitted = True
     try:
         info = _regular_file_stat(descriptor, path)
         with _serialize_file_writes(info):
@@ -663,6 +672,7 @@ class _RequestContext:
     file_requests_stopped: threading.Event = field(default_factory=threading.Event)
     model_mismatch: ACPError | None = None
     resolving_workspace: bool = False
+    deadline: asyncio.Timeout | None = None
 
 
 class _SessionCallbacks:
@@ -692,6 +702,9 @@ class _SessionCallbacks:
         self.initializing = True
         self.initialize_request_id: int | str | None = None
         self.initialize_response: Mapping[str, Any] | None = None
+        self.bootstrap_session_id: str | None = None
+        self.bootstrap_ready = asyncio.Event()
+        self.needs_omp_bootstrap = False
 
     def observe(self, event: StreamEvent) -> None:
         if self.initializing:
@@ -726,10 +739,16 @@ class _SessionCallbacks:
         if message.get("method") != "session/update":
             return
         params = _as_mapping(message.get("params"))
-        if params.get("sessionId") != self.request_context.session_id:
-            return
         update_data = _as_mapping(params.get("update"))
         kind = str(update_data.get("sessionUpdate") or update_data.get("session_update") or "").strip()
+        session_id = params.get("sessionId")
+        if kind == "available_commands_update" and isinstance(session_id, str):
+            if self.request_context.session_id == session_id:
+                self.bootstrap_ready.set()
+            elif self.request_context.session_id is None:
+                self.bootstrap_session_id = session_id
+        if session_id != self.request_context.session_id:
+            return
         if kind == "config_option_update":
             self._check_model(update_data)
             return
@@ -751,6 +770,10 @@ class _SessionCallbacks:
         current = (_model_config_option(update) or {}).get("currentValue")
         if current is None or current == self.expected_model:
             return
+        if (deadline := context.deadline) is not None:
+            when = deadline.when()
+            if deadline.expired() or (when is not None and asyncio.get_running_loop().time() >= when):
+                return
         dispatched = context.prompt_dispatched is True
         timing = "during the prompt" if dispatched else "before the prompt"
         context.model_mismatch = ACPError(
@@ -856,11 +879,18 @@ class _SessionCallbacks:
                 if self.request_context.file_requests_stopped.is_set():
                     raise PermissionError("ACP file writes have stopped for this session.")
 
-                def begin_mutation() -> None:
+                def end_mutation() -> None:
+                    with self._write_start_lock:
+                        self._write_started = False
+                        if self.request_context.file_requests_stopped.is_set():
+                            raise PermissionError("ACP file writes have stopped for this session.")
+
+                def begin_mutation() -> Callable[[], None]:
                     with self._write_start_lock:
                         if self.request_context.file_requests_stopped.is_set():
                             raise PermissionError("ACP file writes have stopped for this session.")
                         self._write_started = True
+                    return end_mutation
 
                 def write_if_active() -> None:
                     if self.request_context.file_requests_stopped.is_set():
@@ -1322,6 +1352,11 @@ class ACPRuntime:
                     # Check the correlated wire result instead, outside observe:
                     # the SDK logs and suppresses observer exceptions.
                     _validate_protocol_version(raw_initialize_result)
+                    agent_info = _as_mapping(_as_mapping(raw_initialize_result).get("agentInfo"))
+                    callbacks.needs_omp_bootstrap = (
+                        agent_info.get("name") == "oh-my-pi"
+                        and agent_info.get("version") == "17.2.0"
+                    )
                     _validate_mcp_transports(mcp_servers, initialize_result)
                     session = await self._request(
                         state,
@@ -1339,6 +1374,8 @@ class ACPRuntime:
                         )
                     state.session = session_data
                     request_context.session_id = str(session_data["sessionId"])
+                    if callbacks.bootstrap_session_id == request_context.session_id:
+                        callbacks.bootstrap_ready.set()
                     try:
                         yield state
                     finally:
@@ -1382,9 +1419,17 @@ class ACPRuntime:
         request_context = _RequestContext()
         try:
             async with asyncio.timeout(timeout_seconds) as deadline:
+                request_context.deadline = deadline
                 async with self._session(request_context=request_context) as state:
                     requested_model = str(model or "").strip()
                     if requested_model:
+                        if state.callbacks.needs_omp_bootstrap:
+                            # In OMP 17.2.0 this is the first update for a new
+                            # session before any selection or prompt. Its
+                            # bootstrap installs the model listener first.
+                            await self._request(
+                                state, "session/bootstrap", state.callbacks.bootstrap_ready.wait(),
+                            )
                         request_context.phase = "model_selection"
                         request_context.method = None
                         request_context.prompt_dispatched = False

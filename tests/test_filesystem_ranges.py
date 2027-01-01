@@ -231,6 +231,63 @@ class FilesystemRangeTests(unittest.TestCase):
         ):
             asyncio.run(exercise())
 
+    def test_cancelled_creation_race_loser_cannot_overwrite_winner(self):
+        winner_writing = threading.Event()
+        loser_opened = threading.Event()
+        release = threading.Event()
+        other_session = _SessionCallbacks(str(self.root), allow_file_requests=True, request_context=_RequestContext())
+        open_file = os.open
+        truncate = os.ftruncate
+        simulate_old_lookup = True
+        target = self.path.resolve()
+
+        def raced_open(path, flags, *args, **kwargs):
+            nonlocal simulate_old_lookup
+            if path == target and winner_writing.is_set() and not flags & os.O_CREAT and simulate_old_lookup:
+                simulate_old_lookup = False
+                raise FileNotFoundError(path)
+            return open_file(path, flags, *args, **kwargs)
+
+        def signal_open(fd, path):
+            if winner_writing.is_set():
+                loser_opened.set()
+            return _regular_file_stat(fd, path)
+
+        def delayed_truncate(fd, length):
+            winner_writing.set()
+            if not release.wait(5):
+                raise TimeoutError("winning write was not released")
+            truncate(fd, length)
+
+        async def exercise():
+            first = asyncio.create_task(self.callbacks.write_text_file(
+                content="winner", path=str(self.path), session_id="first",
+            ))
+            other = None
+            try:
+                self.assertTrue(await asyncio.to_thread(winner_writing.wait, 2))
+                other = asyncio.create_task(other_session.write_text_file(
+                    content="overwritten", path=str(self.path), session_id="second",
+                ))
+                self.assertTrue(await asyncio.to_thread(loser_opened.wait, 2))
+                self.assertFalse(await asyncio.wait_for(other_session.drain_file_workers(), 2))
+                with self.assertRaisesRegex(RequestError, "file writes have stopped"):
+                    await other
+                release.set()
+                await first
+            finally:
+                release.set()
+                await asyncio.gather(*(task for task in (first, other) if task is not None), return_exceptions=True)
+
+        with (
+            patch("hermes_omp_acp._session.os.open", side_effect=raced_open),
+            patch("hermes_omp_acp._session._regular_file_stat", side_effect=signal_open),
+            patch("hermes_omp_acp._session.os.ftruncate", side_effect=delayed_truncate),
+        ):
+            asyncio.run(exercise())
+        self.assertFalse(simulate_old_lookup)
+        self.assertEqual(self.path.read_text(encoding="utf-8"), "winner")
+
     def test_file_replaced_after_open_is_not_reported_as_written(self):
         self.path.write_text("original", encoding="utf-8")
         original = self.root / "original.txt"
