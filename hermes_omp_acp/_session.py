@@ -65,31 +65,48 @@ _WORKSPACE_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="herm
 
 
 @dataclass
-class _FileWriteLock:
+class _FileContentLock:
     lock: LockType = field(default_factory=threading.Lock)
     users: int = 0
 
 
-_WRITE_FILE_LOCKS: dict[tuple[int, int], _FileWriteLock] = {}
-_WRITE_FILE_LOCKS_GUARD = threading.Lock()
+_FILE_CONTENT_LOCKS: dict[tuple[int, int], _FileContentLock] = {}
+_FILE_CONTENT_LOCKS_GUARD = threading.Lock()
+_FILE_LOCK_CANCEL_POLL = 0.05
+_FILE_OPEN_FLAGS = getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
 
 
 @contextmanager
-def _serialize_file_writes(info: os.stat_result) -> Iterator[None]:
+def _lock_file_contents(
+    info: os.stat_result, stopped: threading.Event, *, admitted: bool = False,
+) -> Iterator[None]:
     key = (info.st_dev, info.st_ino)
-    with _WRITE_FILE_LOCKS_GUARD:
-        entry = _WRITE_FILE_LOCKS.get(key)
+    with _FILE_CONTENT_LOCKS_GUARD:
+        entry = _FILE_CONTENT_LOCKS.get(key)
         if entry is None:
-            entry = _WRITE_FILE_LOCKS[key] = _FileWriteLock()
+            entry = _FILE_CONTENT_LOCKS[key] = _FileContentLock()
         entry.users += 1
+    acquired = False
     try:
-        with entry.lock:
-            yield
+        if admitted:
+            acquired = entry.lock.acquire()
+        else:
+            # The synchronous facade joins this worker at loop shutdown.
+            # An unadmitted operation must be able to leave a busy lock.
+            while not stopped.is_set():
+                acquired = entry.lock.acquire(timeout=_FILE_LOCK_CANCEL_POLL)
+                if acquired:
+                    break
+            if stopped.is_set():
+                raise PermissionError("ACP file requests have stopped for this session.")
+        yield
     finally:
-        with _WRITE_FILE_LOCKS_GUARD:
+        if acquired:
+            entry.lock.release()
+        with _FILE_CONTENT_LOCKS_GUARD:
             entry.users -= 1
             if not entry.users:
-                del _WRITE_FILE_LOCKS[key]
+                del _FILE_CONTENT_LOCKS[key]
 
 
 def _resolve_session_workspace() -> str:
@@ -485,18 +502,9 @@ def _regular_file_stat(descriptor: int, path: str | Path) -> os.stat_result:
     return info
 
 
-def _regular_file_opener(path: str, flags: int) -> int:
-    """Open without waiting on a FIFO peer, then reject anything but a regular file."""
-    descriptor = os.open(path, flags | getattr(os, "O_NONBLOCK", 0), 0o666)
-    try:
-        _regular_file_stat(descriptor, path)
-    except BaseException:
-        os.close(descriptor)
-        raise
-    return descriptor
-
-
-def _fs_read_text_file(params: Mapping[str, Any], cwd: str) -> dict[str, str]:
+def _fs_read_text_file(
+    params: Mapping[str, Any], cwd: str, *, stopped: threading.Event,
+) -> dict[str, str]:
     path = _ensure_path_within_cwd(str(params.get("path") or ""), cwd, verb="Read")
     if block_error := get_read_block_error(str(path)):
         raise PermissionError(block_error)
@@ -504,21 +512,28 @@ def _fs_read_text_file(params: Mapping[str, Any], cwd: str) -> dict[str, str]:
     start = line - 1 if isinstance(line, int) and line > 1 else 0
     count = limit if isinstance(limit, int) and limit > 0 else None
     try:
-        with open(path, encoding="utf-8-sig", opener=_regular_file_opener) as stream:
-            if start or count is not None:
-                # Keep splitlines semantics (including Unicode separators) without
-                # reading the rest of the file for a bounded request.
-                lines = (part for physical in stream for part in physical.splitlines(keepends=True))
-                selected = []
-                for index, part in enumerate(lines):
-                    if index < start:
-                        continue
-                    selected.append(part)
-                    if count is not None and len(selected) >= count:
-                        break
-                content = "".join(selected)
-            else:
-                content = stream.read()
+        descriptor = os.open(path, os.O_RDONLY | _FILE_OPEN_FLAGS)
+        try:
+            info = _regular_file_stat(descriptor, path)
+            with _lock_file_contents(info, stopped), os.fdopen(
+                descriptor, encoding="utf-8-sig", closefd=False,
+            ) as stream:
+                if start or count is not None:
+                    # Keep splitlines semantics (including Unicode separators) without
+                    # reading the rest of the file for a bounded request.
+                    lines = (part for physical in stream for part in physical.splitlines(keepends=True))
+                    selected = []
+                    for index, part in enumerate(lines):
+                        if index < start:
+                            continue
+                        selected.append(part)
+                        if count is not None and len(selected) >= count:
+                            break
+                    content = "".join(selected)
+                else:
+                    content = stream.read()
+        finally:
+            os.close(descriptor)
     except FileNotFoundError:
         content = ""
     if content:
@@ -528,6 +543,7 @@ def _fs_read_text_file(params: Mapping[str, Any], cwd: str) -> dict[str, str]:
 
 def _fs_write_text_file(
     params: Mapping[str, Any], cwd: str, *, begin_mutation: Callable[[], Callable[[], None]],
+    stopped: threading.Event,
 ) -> None:
     path = _ensure_path_within_cwd(str(params.get("path") or ""), cwd, verb="Write")
     if denied := get_write_denied_error(str(path)):
@@ -536,13 +552,15 @@ def _fs_write_text_file(
         raise PermissionError(
             f"Write denied: '{path}' requires interactive approval and cannot be written through the ACP file bridge."
         )
-    flags = os.O_WRONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    flags = os.O_WRONLY | _FILE_OPEN_FLAGS
     mutation_admitted = False
     try:
         descriptor = os.open(path, flags)
     except FileNotFoundError:
         end_mutation = begin_mutation()
         path.parent.mkdir(parents=True, exist_ok=True)
+        end_mutation()
+        end_mutation = begin_mutation()
         try:
             descriptor = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o666)
         except FileExistsError:
@@ -554,7 +572,7 @@ def _fs_write_text_file(
             mutation_admitted = True
     try:
         info = _regular_file_stat(descriptor, path)
-        with _serialize_file_writes(info):
+        with _lock_file_contents(info, stopped, admitted=mutation_admitted):
             if not os.path.samestat(info, path.stat(follow_symlinks=False)):
                 raise OSError(f"Path '{path}' changed while waiting to write.")
             if not mutation_admitted:
@@ -814,9 +832,16 @@ class _SessionCallbacks:
                 def read_if_active() -> dict[str, str]:
                     if self.request_context.file_requests_stopped.is_set():
                         raise PermissionError("ACP file reads have stopped for this session.")
-                    return _fs_read_text_file({"path": path, "line": line, "limit": limit}, self.cwd)
+                    return _fs_read_text_file(
+                        {"path": path, "line": line, "limit": limit}, self.cwd,
+                        stopped=self.request_context.file_requests_stopped,
+                    )
 
-                result = await asyncio.to_thread(read_if_active)
+                try:
+                    result = await asyncio.to_thread(read_if_active)
+                except asyncio.CancelledError:
+                    self.request_context.file_requests_stopped.set()
+                    raise
         except Exception as exc:
             raise RequestError(-32602, str(exc)) from exc
         return ReadTextFileResponse(content=result["content"])
@@ -897,6 +922,7 @@ class _SessionCallbacks:
                         raise PermissionError("ACP file writes have stopped for this session.")
                     _fs_write_text_file(
                         {"path": path, "content": content}, self.cwd, begin_mutation=begin_mutation,
+                        stopped=self.request_context.file_requests_stopped,
                     )
 
                 self._write_started = False

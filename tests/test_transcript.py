@@ -106,6 +106,53 @@ class TranscriptTests(unittest.TestCase):
                 self.assertNotIn(secret, prompt)
                 self.assertIn("visible.txt", prompt)
 
+    def test_structured_credential_fields_are_redacted_before_serialization(self):
+        password = 'first"remaining\\password'
+        basic = "Basic b3BhcXVlLWNyZWRlbnRpYWw="
+        unchanged = '{"amount":1e+03, "items":[1,2]}'
+        nested = {
+            "headers": {
+                "Authorization": basic,
+                "Proxy-Authorization": "Custom opaque-credential",
+                "x-api-key": 'opaque"header\\secret',
+                "Accept": "application/json",
+            },
+            "password": password,
+            "mode": "local",
+            "password_policy": "visible",
+            "body": unchanged,
+        }
+        for arguments in (nested, json.dumps(nested), {"body": json.dumps(nested)}):
+            with self.subTest(content_type=type(arguments).__name__):
+                prompt = format_messages_as_prompt([
+                    {"role": "assistant", "tool_calls": [_call("id", "lookup", arguments)]},
+                ])
+                encoded = prompt.split("arguments=", 1)[1].splitlines()[0]
+                decoded = json.loads(json.loads(encoded))
+                if isinstance(decoded, str):
+                    decoded = json.loads(decoded)
+                if "headers" not in decoded:
+                    decoded = json.loads(decoded["body"])
+                self.assertEqual(decoded["headers"]["Authorization"], "***")
+                self.assertEqual(decoded["headers"]["Proxy-Authorization"], "***")
+                self.assertEqual(decoded["headers"]["x-api-key"], "***")
+                self.assertEqual(decoded["headers"]["Accept"], "application/json")
+                self.assertEqual(decoded["password"], "***")
+                self.assertEqual(decoded["mode"], "local")
+                self.assertEqual(decoded["password_policy"], "visible")
+                self.assertEqual(decoded["body"], unchanged)
+
+    def test_encoded_key_with_structured_credential_is_redacted(self):
+        key = json.dumps({"Authorization": 'Basic opaque"credential\\tail'})
+        prompt = format_messages_as_prompt([
+            {"role": "assistant", "tool_calls": [_call("id", "lookup", {key: "visible"})]},
+        ])
+        encoded = prompt.split("arguments=", 1)[1].splitlines()[0]
+        decoded = json.loads(json.loads(encoded))
+        [(safe_key, value)] = decoded.items()
+        self.assertEqual(json.loads(safe_key), {"Authorization": "***"})
+        self.assertEqual(value, "visible")
+
     def test_escaped_vault_values_are_omitted_from_decoded_history(self):
         fixture = 'opaque"credential\\for-testing'
         self.addCleanup(clear_vault_redaction_values)

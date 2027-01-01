@@ -105,7 +105,7 @@ class FilesystemRangeTests(unittest.TestCase):
                 loop_ran = threading.Event()
                 observed = []
 
-                def slow_file_work(params, cwd, *, begin_mutation=None):
+                def slow_file_work(params, cwd, *, begin_mutation=None, stopped):
                     if begin_mutation is not None:
                         begin_mutation()
                     observed.append(loop_ran.wait(timeout=5))
@@ -329,7 +329,7 @@ class FilesystemRangeTests(unittest.TestCase):
             release = threading.Event()
             writes = []
 
-            def delayed_write(params, cwd, *, begin_mutation):
+            def delayed_write(params, cwd, *, begin_mutation, stopped):
                 begin_mutation()
                 started.set()
                 if not release.wait(5):
@@ -374,7 +374,7 @@ class FilesystemRangeTests(unittest.TestCase):
             runtime = ACPRuntime(mcp_enabled=False)
             owner, _ = runtime._begin_session(context)
 
-            def delayed_write(params, cwd, *, begin_mutation):
+            def delayed_write(params, cwd, *, begin_mutation, stopped):
                 begin_mutation()
                 started.set()
                 if not release.wait(5):
@@ -416,7 +416,7 @@ class FilesystemRangeTests(unittest.TestCase):
             runtime = ACPRuntime(mcp_enabled=False)
             owner, _ = runtime._begin_session(self.callbacks.request_context)
 
-            def delayed_write(params, cwd, *, begin_mutation):
+            def delayed_write(params, cwd, *, begin_mutation, stopped):
                 begin_mutation()
                 started.set()
                 release.wait(2)
@@ -453,7 +453,7 @@ class FilesystemRangeTests(unittest.TestCase):
             finish_cancel = asyncio.Event()
             writes = []
 
-            def delayed_write(params, cwd, *, begin_mutation):
+            def delayed_write(params, cwd, *, begin_mutation, stopped):
                 begin_mutation()
                 writes.append(params["content"])
                 if params["content"] == "first":
@@ -516,7 +516,7 @@ class FilesystemRangeTests(unittest.TestCase):
             release = threading.Event()
             reads = []
 
-            def delayed_read(params, cwd):
+            def delayed_read(params, cwd, *, stopped):
                 reads.append(params["line"])
                 if params["line"] == 1:
                     started.set()
@@ -605,7 +605,7 @@ class FilesystemRangeTests(unittest.TestCase):
             started = threading.Event()
             release = threading.Event()
 
-            def failing_write(params, cwd, *, begin_mutation):
+            def failing_write(params, cwd, *, begin_mutation, stopped):
                 begin_mutation()
                 started.set()
                 if not release.wait(5):
@@ -627,6 +627,174 @@ class FilesystemRangeTests(unittest.TestCase):
                     release.set()
 
         asyncio.run(exercise())
+
+    def test_cancelled_inode_waiters_retire_before_active_writer_finishes(self):
+        self.path.write_text("original", encoding="utf-8")
+        alias = self.root.resolve() / "alias.txt"
+        os.link(self.path, alias)
+        writing = threading.Event()
+        release = threading.Event()
+        opened = threading.Event()
+        truncate = os.ftruncate
+        original_stat = _regular_file_stat
+
+        def delayed_truncate(fd, length):
+            truncate(fd, length)
+            writing.set()
+            if not release.wait(5):
+                raise TimeoutError("writer was not released")
+
+        def signal_stat(fd, path):
+            info = original_stat(fd, path)
+            if Path(path) == alias:
+                opened.set()
+            return info
+
+        def run_waiter(read):
+            callbacks = _SessionCallbacks(str(self.root), allow_file_requests=True, request_context=_RequestContext())
+
+            async def exercise():
+                if read:
+                    request = asyncio.create_task(callbacks.read_text_file(path=str(alias), session_id="reader"))
+                else:
+                    request = asyncio.create_task(callbacks.write_text_file(
+                        content="loser", path=str(alias), session_id="writer",
+                    ))
+                self.assertTrue(await asyncio.to_thread(opened.wait, 2))
+                request.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await request
+
+            asyncio.run(exercise())
+
+        async def exercise():
+            writer = asyncio.create_task(self.callbacks.write_text_file(
+                content="complete", path=str(self.path), session_id="writer",
+            ))
+            try:
+                self.assertTrue(await asyncio.to_thread(writing.wait, 2))
+                for read in (False, True):
+                    opened.clear()
+                    await asyncio.wait_for(asyncio.to_thread(run_waiter, read), 2)
+                    self.assertFalse(writer.done())
+            finally:
+                release.set()
+                await writer
+
+        with (
+            patch("hermes_omp_acp._session.os.ftruncate", side_effect=delayed_truncate),
+            patch("hermes_omp_acp._session._regular_file_stat", side_effect=signal_stat),
+        ):
+            asyncio.run(exercise())
+        self.assertEqual(self.path.read_text(encoding="utf-8"), "complete")
+
+    def test_stop_after_mkdir_does_not_create_target(self):
+        self.path = self.root / "new" / "target.txt"
+        made_directory = threading.Event()
+        release = threading.Event()
+        mkdir = Path.mkdir
+        parent = self.path.parent.resolve()
+
+        def delayed_mkdir(path, *args, **kwargs):
+            mkdir(path, *args, **kwargs)
+            if path == parent:
+                made_directory.set()
+                if not release.wait(5):
+                    raise TimeoutError("mkdir was not released")
+
+        async def exercise():
+            request = asyncio.create_task(self.callbacks.write_text_file(
+                content="not created", path=str(self.path), session_id="fixture",
+            ))
+            try:
+                self.assertTrue(await asyncio.to_thread(made_directory.wait, 2))
+                self.callbacks.request_context.file_requests_stopped.set()
+            finally:
+                release.set()
+            with self.assertRaisesRegex(RequestError, "file writes have stopped"):
+                await request
+
+        with patch.object(Path, "mkdir", delayed_mkdir):
+            asyncio.run(exercise())
+        self.assertFalse(self.path.exists())
+
+    def test_cancel_after_exclusive_create_finishes_the_file(self):
+        created = threading.Event()
+        release = threading.Event()
+        open_file = os.open
+        target = self.path.resolve()
+
+        def delayed_create(path, flags, *args, **kwargs):
+            descriptor = open_file(path, flags, *args, **kwargs)
+            if Path(path) == target and flags & os.O_EXCL:
+                created.set()
+                if not release.wait(5):
+                    os.close(descriptor)
+                    raise TimeoutError("create was not released")
+            return descriptor
+
+        async def exercise():
+            request = asyncio.create_task(self.callbacks.write_text_file(
+                content="complete", path=str(self.path), session_id="fixture",
+            ))
+            try:
+                self.assertTrue(await asyncio.to_thread(created.wait, 2))
+                request.cancel()
+                await asyncio.sleep(0)
+                self.assertFalse(request.done())
+            finally:
+                release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await request
+
+        with patch("hermes_omp_acp._session.os.open", side_effect=delayed_create):
+            asyncio.run(exercise())
+        self.assertEqual(self.path.read_text(encoding="utf-8"), "complete")
+
+    def test_read_through_hard_link_waits_for_truncated_writer(self):
+        self.path.write_text("old", encoding="utf-8")
+        alias = self.root.resolve() / "alias.txt"
+        os.link(self.path, alias)
+        writing = threading.Event()
+        read_opened = threading.Event()
+        release = threading.Event()
+        truncate = os.ftruncate
+
+        def delayed_truncate(fd, length):
+            truncate(fd, length)
+            writing.set()
+            if not release.wait(5):
+                raise TimeoutError("writer was not released")
+
+        def signal_stat(fd, path):
+            info = _regular_file_stat(fd, path)
+            if Path(path) == alias:
+                read_opened.set()
+            return info
+
+        async def exercise():
+            reader = _SessionCallbacks(str(self.root), allow_file_requests=True, request_context=_RequestContext())
+            writer = asyncio.create_task(self.callbacks.write_text_file(
+                content="complete replacement", path=str(self.path), session_id="writer",
+            ))
+            read = None
+            try:
+                self.assertTrue(await asyncio.to_thread(writing.wait, 2))
+                read = asyncio.create_task(reader.read_text_file(path=str(alias), session_id="reader"))
+                self.assertTrue(await asyncio.to_thread(read_opened.wait, 2))
+                self.assertFalse(read.done())
+                release.set()
+                await writer
+                self.assertEqual((await read).content, "complete replacement")
+            finally:
+                release.set()
+                await asyncio.gather(*(task for task in (writer, read) if task), return_exceptions=True)
+
+        with (
+            patch("hermes_omp_acp._session.os.ftruncate", side_effect=delayed_truncate),
+            patch("hermes_omp_acp._session._regular_file_stat", side_effect=signal_stat),
+        ):
+            asyncio.run(exercise())
 
     def test_redaction_keeps_multiline_context_and_is_forced(self):
         # Synthetic credentials only. Redact once after joining the range, not

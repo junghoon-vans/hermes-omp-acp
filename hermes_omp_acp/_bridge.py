@@ -11,7 +11,11 @@ from agent.acp_openai_bridge import (
     extract_tool_calls_from_text,
     render_tool_bridge_sections,
 )
-from agent.redact import redact_sensitive_text
+from agent.redact import (
+    SECRET_HEADER_NAME_LIST,
+    is_secret_field_name,
+    redact_sensitive_text,
+)
 
 from .errors import ACPCancelledError, ACPError
 
@@ -76,6 +80,9 @@ def _history_json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e")
 
 
+_CREDENTIAL_HEADERS = frozenset(("authorization", "proxy-authorization", *SECRET_HEADER_NAME_LIST))
+
+
 class _HistoryNumber(str):
     """A number lexeme validated by the JSON decoder."""
 
@@ -117,10 +124,20 @@ def _redact_decoded_values(value: Any) -> Any:
                 # Dropped duplicate fields have not been scrubbed, even when
                 # the retained values match the parsed object.
                 if has_duplicates or scrubbed != decoded:
-                    value = _dump_history_body(scrubbed)
+                    return _dump_history_body(scrubbed)
+                return value
         return redact_sensitive_text(value, force=True)
     if isinstance(value, dict):
-        return {_redact_decoded_values(key): _redact_decoded_values(item) for key, item in value.items()}
+        result = {}
+        for key, item in value.items():
+            safe_key = _redact_decoded_values(key)
+            if isinstance(key, str) and isinstance(item, str) and not isinstance(item, _HistoryNumber) and (
+                key.casefold() in _CREDENTIAL_HEADERS or is_secret_field_name(key)
+            ):
+                result[safe_key] = "***" if item else item
+            else:
+                result[safe_key] = _redact_decoded_values(item)
+        return result
     if isinstance(value, (list, tuple)):
         return [_redact_decoded_values(item) for item in value]
     return value
@@ -138,8 +155,6 @@ def _render_tool_calls(tool_calls: Any, tool_names: dict[str, str]) -> list[str]
             encoded = json.dumps(value, ensure_ascii=False)
         except (TypeError, ValueError, RecursionError):
             return '"[unserializable historical value omitted]"'
-        if not isinstance(value, str):
-            encoded = redact_sensitive_text(encoded, force=True)
         return _history_json(encoded)
 
     for call in tool_calls:
