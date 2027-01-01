@@ -655,6 +655,9 @@ class _SessionCallbacks:
         self._ensure_file_access("fs/read_text_file")
         try:
             async with self._file_lock:
+                if self.request_context.file_requests_stopped.is_set():
+                    raise PermissionError("ACP file reads have stopped for this session.")
+
                 def read_if_active() -> dict[str, str]:
                     if self.request_context.file_requests_stopped.is_set():
                         raise PermissionError("ACP file reads have stopped for this session.")

@@ -335,6 +335,16 @@ class FilesystemRangeTests(unittest.TestCase):
 
         asyncio.run(exercise())
 
+    def test_stopped_read_rejects_without_submitting_executor_work(self):
+        async def exercise():
+            self.callbacks.request_context.file_requests_stopped.set()
+            with patch("hermes_omp_acp._session.asyncio.to_thread") as submit:
+                with self.assertRaisesRegex(RequestError, "file reads have stopped"):
+                    await self.callbacks.read_text_file(path=str(self.path), session_id="fixture")
+                submit.assert_not_awaited()
+
+        asyncio.run(exercise())
+
     def test_drain_does_not_wait_for_executor_queued_write(self):
         async def exercise():
             loop = asyncio.get_running_loop()
