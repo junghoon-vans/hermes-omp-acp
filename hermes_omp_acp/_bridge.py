@@ -32,7 +32,12 @@ _PROMPT_PREAMBLE = (
     "If no tool is needed, answer normally.",
 )
 # ACP prompts are sent as text only, so these content parts cannot be forwarded.
-_MEDIA_PART_TYPES = {"image", "image_url", "input_image", "audio", "input_audio", "file", "input_file"}
+_MEDIA_PART_TYPES = {
+    "image", "image_url", "input_image",
+    "audio", "audio_url", "input_audio",
+    "file", "file_url", "input_file",
+    "video", "video_url", "input_video",
+}
 
 
 def format_messages_as_prompt(

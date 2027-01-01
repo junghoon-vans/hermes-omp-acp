@@ -116,6 +116,15 @@ class TranscriptTests(unittest.TestCase):
         self.assertIn("User:\nCompare these\n[image_url attachment omitted", prompt)
         self.assertNotIn("FIXTUREDATA", prompt)
 
+    def test_url_media_parts_never_forward_their_inline_payload(self):
+        for kind in ("audio_url", "file_url", "video_url", "input_video", "video"):
+            part = {"type": kind, kind: {"url": "data:application/octet-stream;base64,FIXTUREDATA"}}
+            for content in (part, [part]):
+                with self.subTest(kind=kind, multipart=isinstance(content, list)):
+                    prompt = format_messages_as_prompt([{"role": "user", "content": content}])
+                    self.assertIn(f"[{kind} attachment omitted", prompt)
+                    self.assertNotIn("FIXTUREDATA", prompt)
+
     def test_standalone_and_list_media_precede_text_and_malformed_types_are_safe(self):
         for content in (
             {"type": "file", "text": "SECRET", "content": "SECRET"},
