@@ -139,7 +139,10 @@ def _render_message_content(content: Any) -> str:
             return content["content"].strip()
         return json.dumps(content, ensure_ascii=True)
     if isinstance(content, list):
-        return "\n".join(part for part in map(_render_content_part, content) if part).strip()
+        return "\n".join(
+            rendered for part in content
+            if (rendered := _render_content_part(part)) or isinstance(part, str)
+        ).strip()
     return str(content).strip()
 
 

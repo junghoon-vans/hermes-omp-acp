@@ -102,6 +102,12 @@ class TranscriptTests(unittest.TestCase):
         self.assertNotIn("binary", prompt)
         self.assertIn("User:\nContinue", prompt)
 
+    def test_multipart_text_keeps_explicit_blank_lines_only(self):
+        prompt = format_messages_as_prompt([{"role": "user", "content": [
+            "first", "", {"type": "unsupported"}, "second",
+        ]}])
+        self.assertIn("User:\nfirst\n\nsecond", prompt)
+
     def test_attachments_are_flagged_without_sending_their_data(self):
         prompt = format_messages_as_prompt([{"role": "user", "content": [
             {"type": "text", "text": "Compare these"},
