@@ -78,6 +78,16 @@ def _history_json(value: Any) -> str:
 
 def _redact_decoded_values(value: Any) -> Any:
     if isinstance(value, str):
+        # Tool arguments can contain JSON strings themselves (e.g. an HTTP body).
+        if value.lstrip()[:1] in ("{", "[", '"'):
+            try:
+                decoded = json.loads(value)
+            except ValueError:
+                pass
+            else:
+                scrubbed = _redact_decoded_values(decoded)
+                if scrubbed != decoded:
+                    value = json.dumps(scrubbed, ensure_ascii=False)
         return redact_sensitive_text(value, force=True)
     if isinstance(value, dict):
         return {_redact_decoded_values(key): _redact_decoded_values(item) for key, item in value.items()}
@@ -94,17 +104,7 @@ def _render_tool_calls(tool_calls: Any, tool_names: dict[str, str]) -> list[str]
 
     def historical_value(value: Any, *, redact: bool = False) -> str:
         try:
-            if redact and isinstance(value, str):
-                try:
-                    decoded = json.loads(value)
-                except ValueError:
-                    pass
-                else:
-                    scrubbed = _redact_decoded_values(decoded)
-                    if scrubbed != decoded:
-                        value = json.dumps(scrubbed, ensure_ascii=False)
-                value = redact_sensitive_text(value, force=True)
-            elif redact:
+            if redact:
                 value = _redact_decoded_values(value)
             encoded = json.dumps(value, ensure_ascii=False)
         except (TypeError, ValueError, RecursionError):
