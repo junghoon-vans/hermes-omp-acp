@@ -30,11 +30,11 @@ lock's declared overrides. Unrecognized reports fail; without that helper the
 raw failure is retained. There is no separate SDK-version matrix because these
 official compatibility points pin 0.9.0.
 
-The provider wheel's native integration suite starts with `omp-acp-provider` already enabled in a temporary Hermes configuration. A separate PM Git-install job exercises the official installation lifecycle rather than treating that wheel setup as admission proof.
+The provider wheel's native integration suite starts with `omp-acp-provider` already enabled in a temporary Hermes configuration. Separate PM Git-install jobs exercise the official installation lifecycle rather than treating that wheel setup as admission proof.
 
 ### PM-managed Git installation
 
-The dedicated job targets unmodified Hermes 0.22.5 at `bf0203a794a07aac3ff764972ab9087baa4e4f4e`, bootstrapped with Python 3.14 and the `acp` extra. Hermes 0.21.4 has no `pm` package or transactional plugin-admission module; its existing wheel/runtime lane is retained, not silently skipped by the PM job. The dynamic latest and pinned `all` wheel lanes remain independent compatibility checks; PM admission is claimed only for the pinned `acp` baseline.
+The PM matrix tests unmodified Hermes 0.22.5 at `bf0203a794a07aac3ff764972ab9087baa4e4f4e` and the latest stable Hermes release, resolved to a commit at run time. Both use Python 3.14 and the `acp` extra. Hermes 0.21.4 has no `pm` package or transactional plugin admission, so it remains covered by the minimum wheel/runtime lane. The PM jobs do not replace the wheel compatibility checks.
 
 The command shape follows the [official plugin installation guide](https://hermes-agent.nousresearch.com/docs/user-guide/features/plugins); supported flags and admission behavior are checked against the [pinned install implementation](https://github.com/NousResearch/hermes-agent/blob/bf0203a794a07aac3ff764972ab9087baa4e4f4e/hermes_cli/plugins_cmd_install.py) and [PM CLI](https://github.com/NousResearch/hermes-agent/blob/bf0203a794a07aac3ff764972ab9087baa4e4f4e/pm/cli.py), not assumed from mutable current documentation.
 
