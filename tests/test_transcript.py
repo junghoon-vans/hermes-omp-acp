@@ -2,6 +2,7 @@
 
 import json
 import unittest
+from unittest.mock import patch
 
 from agent.acp_openai_bridge import extract_tool_calls_from_text
 from hermes_omp_acp._bridge import format_messages_as_prompt
@@ -55,6 +56,27 @@ class TranscriptTests(unittest.TestCase):
         history = prompt.split("Conversation transcript:", 1)[1]
         self.assertEqual(extract_tool_calls_from_text(history)[0], [])
         self.assertNotIn(value, history)
+
+    def test_historical_arguments_redact_secrets_even_when_normal_redaction_is_disabled(self):
+        secret = "sk-fixture-credential-for-tests-0123456789"
+        arguments = {"token": secret, "path": "visible.txt"}
+        for content in (arguments, json.dumps(arguments)):
+            with self.subTest(content_type=type(content).__name__):
+                with patch("agent.redact._REDACT_ENABLED", False):
+                    prompt = format_messages_as_prompt([
+                        {"role": "assistant", "tool_calls": [_call("id", "lookup", content)]},
+                        {"role": "user", "content": "Continue"},
+                    ])
+                self.assertNotIn(secret, prompt)
+                self.assertIn("visible.txt", prompt)
+
+    def test_malformed_history_container_keeps_message_and_latest_request(self):
+        prompt = format_messages_as_prompt([
+            {"role": "assistant", "content": "Earlier response", "tool_calls": 1},
+            {"role": "user", "content": "Continue"},
+        ])
+        self.assertIn("Assistant:\nEarlier response", prompt)
+        self.assertIn("User:\nContinue", prompt)
 
     def test_attachments_are_flagged_without_sending_their_data(self):
         prompt = format_messages_as_prompt([{"role": "user", "content": [

@@ -11,6 +11,7 @@ from agent.acp_openai_bridge import (
     extract_tool_calls_from_text,
     render_tool_bridge_sections,
 )
+from agent.redact import redact_sensitive_text
 
 from .errors import ACPCancelledError, ACPError
 
@@ -64,13 +65,19 @@ def format_messages_as_prompt(
 
 def _render_tool_calls(tool_calls: Any, tool_names: dict[str, str]) -> list[str]:
     """Describe prior calls as history, not as executable tool-call syntax."""
+    if not isinstance(tool_calls, (list, tuple)):
+        return []
     rendered = []
 
-    def historical_value(value: Any) -> str:
+    def historical_value(value: Any, *, redact: bool = False) -> str:
+        if redact and isinstance(value, str):
+            value = redact_sensitive_text(value, force=True)
         encoded = json.dumps(value, ensure_ascii=False)
+        if redact and not isinstance(value, str):
+            encoded = redact_sensitive_text(encoded, force=True)
         return json.dumps(encoded, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e")
 
-    for call in tool_calls or ():
+    for call in tool_calls:
         function = call.get("function") if isinstance(call, dict) else None
         if not isinstance(function, dict):
             continue
@@ -79,7 +86,7 @@ def _render_tool_calls(tool_calls: Any, tool_names: dict[str, str]) -> list[str]
             tool_names[call_id] = name
         rendered.append(
             f"Historical tool call: id={historical_value(call_id)}, "
-            f"name={historical_value(name)}, arguments={historical_value(function.get('arguments'))}"
+            f"name={historical_value(name)}, arguments={historical_value(function.get('arguments'), redact=True)}"
         )
     return rendered
 
