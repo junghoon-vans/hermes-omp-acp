@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -195,6 +196,105 @@ class FilesystemRangeTests(unittest.TestCase):
                 finally:
                     release.set()
                     runtime._finish_session(owner, None)
+
+        asyncio.run(exercise())
+
+    def test_shutdown_hooks_on_event_loop_do_not_wait_for_write(self):
+        async def exercise(hook):
+            started = threading.Event()
+            release = threading.Event()
+            finished = threading.Event()
+            runtime = ACPRuntime(mcp_enabled=False)
+            owner, _ = runtime._begin_session(self.callbacks.request_context)
+
+            def delayed_write(params, cwd):
+                started.set()
+                release.wait(2)
+                finished.set()
+
+            with (
+                patch("hermes_omp_acp._session._fs_write_text_file", side_effect=delayed_write),
+                patch.object(runtime, "_schedule_cancellation"),
+            ):
+                write = asyncio.create_task(self.callbacks.write_text_file(
+                    content="first", path=str(self.path), session_id="fixture",
+                ))
+                try:
+                    self.assertTrue(await asyncio.to_thread(started.wait, 2))
+                    getattr(runtime, hook)()
+                    self.assertFalse(finished.is_set(), f"{hook} waited on the event-loop thread")
+                finally:
+                    release.set()
+                    await write
+                    runtime._finish_session(owner, None)
+
+        for hook in ("cancel", "close"):
+            with self.subTest(hook=hook):
+                self.callbacks = _SessionCallbacks(
+                    str(self.root), allow_file_requests=True, request_context=_RequestContext(),
+                )
+                asyncio.run(exercise(hook))
+
+    def test_timeout_stops_queued_write_before_notifying_peer(self):
+        async def exercise():
+            started = threading.Event()
+            release = threading.Event()
+            cancel_started = asyncio.Event()
+            finish_cancel = asyncio.Event()
+            writes = []
+
+            def delayed_write(params, cwd):
+                writes.append(params["content"])
+                if params["content"] == "first":
+                    started.set()
+                    if not release.wait(5):
+                        raise RuntimeError("write was not released")
+
+            async def stall():
+                await asyncio.Event().wait()
+
+            async def notify(_context):
+                cancel_started.set()
+                await finish_cancel.wait()
+
+            runtime = ACPRuntime(mcp_enabled=False)
+            context = self.callbacks.request_context
+            state = SimpleNamespace(
+                request_context=context, process=SimpleNamespace(wait=stall),
+                stdout=SimpleNamespace(failure=None, failure_ready=asyncio.Event()),
+            )
+
+            async def prompt(deadline):
+                async with deadline:
+                    await runtime._request(state, "session/prompt", stall())
+
+            with (
+                patch("hermes_omp_acp._session._fs_write_text_file", side_effect=delayed_write),
+                patch.object(runtime, "_notify_prompt_cancel", side_effect=notify),
+            ):
+                deadline = asyncio.timeout(None)
+                first = asyncio.create_task(self.callbacks.write_text_file(
+                    content="first", path=str(self.path), session_id="fixture",
+                ))
+                request = asyncio.create_task(prompt(deadline))
+                try:
+                    self.assertTrue(await asyncio.to_thread(started.wait, 5))
+                    queued = asyncio.create_task(self.callbacks.write_text_file(
+                        content="queued", path=str(self.path), session_id="fixture",
+                    ))
+                    await asyncio.sleep(0)
+                    deadline.reschedule(asyncio.get_running_loop().time())
+                    async with asyncio.timeout(5):
+                        await cancel_started.wait()
+                        release.set()
+                        await first
+                        await queued
+                    self.assertEqual(writes, ["first"])
+                finally:
+                    release.set()
+                    finish_cancel.set()
+                    with self.assertRaises(TimeoutError):
+                        await request
 
         asyncio.run(exercise())
 

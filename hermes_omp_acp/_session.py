@@ -901,13 +901,20 @@ class ACPRuntime:
     ) -> None:
         # The event was set under the active lock. A worker must check it while
         # holding this gate, so acquiring the gate drains only already-started
-        # filesystem mutations, without waiting for the event loop or teardown.
+        # filesystem mutations. A synchronous hook on an event-loop thread
+        # cannot wait here; its active completions drain the workers asynchronously.
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            return
         for _, request in requests:
             with request.file_write_gate:
                 pass
 
     def cancel(self) -> None:
-        """Request cancellation and wait for any running filesystem writes."""
+        """Request cancellation; drain writes synchronously only off an event loop."""
         with self._active_lock:
             requests = tuple((loop, request) for loop, _, request in self._active_tasks.values())
             for _, request in requests:
@@ -960,6 +967,7 @@ class ACPRuntime:
             await _wait_for_stderr(state.stderr_task)
             raise _process_exit_error(state.process, state.stderr_tail)
         except asyncio.CancelledError as exc:
+            context.file_requests_stopped.set()
             if method == "session/prompt" and not context.cancel_requested and not response_task.done():
                 # Native task cancellation and the request deadline are local
                 # to this session. Notify its peer before abandoning the turn,
@@ -1155,7 +1163,10 @@ class ACPRuntime:
                         )
                     state.session = session_data
                     request_context.session_id = str(session_data["sessionId"])
-                    yield state
+                    try:
+                        yield state
+                    finally:
+                        request_context.file_requests_stopped.set()
             except FileNotFoundError as exc:
                 raise ACPError(
                     "Could not start the configured OMP ACP executable.",
@@ -1314,7 +1325,7 @@ class ACPRuntime:
         raise failure
 
     def close(self) -> None:
-        """Request shutdown and wait for any running filesystem writes."""
+        """Request shutdown; drain writes synchronously only off an event loop."""
         with self._active_lock:
             self._generation += 1
             requests = tuple((loop, request) for loop, _, request in self._active_tasks.values())
