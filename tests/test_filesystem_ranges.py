@@ -192,6 +192,45 @@ class FilesystemRangeTests(unittest.TestCase):
             asyncio.run(exercise())
         self.assertEqual(self.path.read_text(encoding="utf-8"), "short")
 
+    def test_stalled_write_does_not_block_creation_of_an_unrelated_file(self):
+        self.path.write_text("original", encoding="utf-8")
+        first_inode = self.path.stat().st_ino
+        independent_path = self.root / "unrelated.txt"
+        blocked = threading.Event()
+        release = threading.Event()
+        other_session = _SessionCallbacks(str(self.root), allow_file_requests=True, request_context=_RequestContext())
+        truncate = os.ftruncate
+
+        def delayed_truncate(fd, length):
+            if os.fstat(fd).st_ino == first_inode:
+                blocked.set()
+                if not release.wait(5):
+                    raise TimeoutError("stalled write was not released")
+            truncate(fd, length)
+
+        async def exercise():
+            first = asyncio.create_task(self.callbacks.write_text_file(
+                content="first", path=str(self.path), session_id="first",
+            ))
+            other = None
+            try:
+                self.assertTrue(await asyncio.to_thread(blocked.wait, 2))
+                other = asyncio.create_task(other_session.write_text_file(
+                    content="independent", path=str(independent_path), session_id="second",
+                ))
+                await asyncio.wait_for(other, 2)
+                self.assertEqual(independent_path.read_text(encoding="utf-8"), "independent")
+            finally:
+                release.set()
+                await asyncio.gather(*(task for task in (first, other) if task is not None), return_exceptions=True)
+
+        # Force the same legacy stripe without changing the inodes on disk.
+        with (
+            patch("hermes_omp_acp._session.hash", return_value=0, create=True),
+            patch("hermes_omp_acp._session.os.ftruncate", side_effect=delayed_truncate),
+        ):
+            asyncio.run(exercise())
+
     def test_file_replaced_after_open_is_not_reported_as_written(self):
         self.path.write_text("original", encoding="utf-8")
         original = self.root / "original.txt"

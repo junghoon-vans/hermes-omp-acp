@@ -11,9 +11,10 @@ import shlex
 import stat
 import tempfile
 import threading
-from collections.abc import AsyncGenerator, Callable, Coroutine, Mapping
+from _thread import LockType
+from collections.abc import AsyncGenerator, Callable, Coroutine, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import copy_context
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -61,8 +62,34 @@ _CANCEL_SEND_TIMEOUT = 0.25
 _CANCEL_CONFIRM_TIMEOUT = 0.5
 # Session admission must not queue behind file callbacks already blocked in I/O.
 _WORKSPACE_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="hermes-omp-workspace")
-# Stripe by open-file identity so hard links share a lock without retaining inodes.
-_WRITE_FILE_LOCKS = tuple(threading.Lock() for _ in range(64))
+
+
+@dataclass
+class _FileWriteLock:
+    lock: LockType = field(default_factory=threading.Lock)
+    users: int = 0
+
+
+_WRITE_FILE_LOCKS: dict[tuple[int, int], _FileWriteLock] = {}
+_WRITE_FILE_LOCKS_GUARD = threading.Lock()
+
+
+@contextmanager
+def _serialize_file_writes(info: os.stat_result) -> Iterator[None]:
+    key = (info.st_dev, info.st_ino)
+    with _WRITE_FILE_LOCKS_GUARD:
+        entry = _WRITE_FILE_LOCKS.get(key)
+        if entry is None:
+            entry = _WRITE_FILE_LOCKS[key] = _FileWriteLock()
+        entry.users += 1
+    try:
+        with entry.lock:
+            yield
+    finally:
+        with _WRITE_FILE_LOCKS_GUARD:
+            entry.users -= 1
+            if not entry.users:
+                del _WRITE_FILE_LOCKS[key]
 
 
 def _resolve_session_workspace() -> str:
@@ -518,8 +545,7 @@ def _fs_write_text_file(params: Mapping[str, Any], cwd: str, *, begin_mutation: 
         descriptor = os.open(path, flags | os.O_CREAT, 0o666)
     try:
         info = _regular_file_stat(descriptor, path)
-        lock = _WRITE_FILE_LOCKS[hash((info.st_dev, info.st_ino)) % len(_WRITE_FILE_LOCKS)]
-        with lock:
+        with _serialize_file_writes(info):
             if not os.path.samestat(info, path.stat(follow_symlinks=False)):
                 raise OSError(f"Path '{path}' changed while waiting to write.")
             if not mutation_admitted:
