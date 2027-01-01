@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from agent.acp_openai_bridge import extract_tool_calls_from_text
+from agent.redact import clear_vault_redaction_values, register_vault_redaction_value
 from hermes_omp_acp._bridge import format_messages_as_prompt
 
 
@@ -81,6 +82,23 @@ class TranscriptTests(unittest.TestCase):
                     ])
                 self.assertNotIn(secret, prompt)
                 self.assertIn("visible.txt", prompt)
+
+    def test_escaped_vault_values_are_omitted_from_decoded_history(self):
+        fixture = 'opaque"credential\\for-testing'
+        self.addCleanup(clear_vault_redaction_values)
+        register_vault_redaction_value(fixture)
+        arguments = {"items": [{"value": fixture}], "path": "visible.txt"}
+        for content in (arguments, json.dumps(arguments)):
+            with self.subTest(content_type=type(content).__name__):
+                prompt = format_messages_as_prompt([
+                    {"role": "assistant", "tool_calls": [_call("id", "lookup", content)]},
+                ])
+                encoded = prompt.split("arguments=", 1)[1].splitlines()[0]
+                decoded = json.loads(json.loads(encoded))
+                if isinstance(decoded, str):
+                    decoded = json.loads(decoded)
+                self.assertNotEqual(decoded["items"][0]["value"], fixture)
+                self.assertEqual(decoded["path"], "visible.txt")
 
     def test_malformed_history_container_keeps_message_and_latest_request(self):
         prompt = format_messages_as_prompt([

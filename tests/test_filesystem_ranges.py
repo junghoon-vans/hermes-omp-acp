@@ -261,7 +261,7 @@ class FilesystemRangeTests(unittest.TestCase):
             runtime = ACPRuntime(mcp_enabled=False)
             context = self.callbacks.request_context
             state = SimpleNamespace(
-                request_context=context, process=SimpleNamespace(wait=stall),
+                request_context=context, callbacks=self.callbacks, process=SimpleNamespace(wait=stall),
                 stdout=SimpleNamespace(failure=None, failure_ready=asyncio.Event()),
             )
 

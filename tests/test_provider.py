@@ -8,6 +8,7 @@ import shlex
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -16,6 +17,7 @@ from agent.auxiliary_client import _to_async_client
 from agent.runtime_cwd import reset_session_cwd, set_session_cwd
 from providers import get_provider_profile
 
+from hermes_omp_acp._session import ACPRuntime
 from hermes_omp_acp.provider import register
 from hermes_omp_acp.errors import ACPError, ACPCancelledError
 
@@ -139,6 +141,30 @@ class ProviderTests(unittest.TestCase):
                 finally:
                     reset_session_cwd(token)
                 self.assertTrue((workspace / "prompt-executed").exists())
+
+    def test_async_cancel_interrupts_workspace_lookup_before_launch(self):
+        async def exercise():
+            loop = asyncio.get_running_loop()
+            started = asyncio.Event()
+            release = threading.Event()
+            runtime = ACPRuntime(command="must-not-start", args=[])
+
+            def resolve():
+                loop.call_soon_threadsafe(started.set)
+                release.wait(2)
+                return self.home
+
+            with patch("hermes_omp_acp._session.resolve_agent_cwd", side_effect=resolve):
+                request = asyncio.create_task(runtime.run("Work", None, 5))
+                try:
+                    await asyncio.wait_for(started.wait(), 1)
+                    runtime.cancel()
+                    with self.assertRaises(ACPCancelledError):
+                        await asyncio.wait_for(request, 1)
+                finally:
+                    release.set()
+
+        asyncio.run(exercise())
 
     def client(self):
         return self.profile.create_client(acp_cwd=str(self.home))
@@ -329,6 +355,33 @@ class ProviderTests(unittest.TestCase):
                 self.assertFalse((self.home / "prompt-executed").exists(),
                                  "A failed model selection must not execute the task")
 
+    def test_model_switch_during_prompt_fails_without_retry(self):
+        for mode in ("model-switch-running", "model-switch-reverted"):
+            with self.subTest(mode=mode):
+                args = shlex.join([str(Path(__file__).with_name("acp_peer.py")), mode])
+                with patch.dict(os.environ, {"HERMES_OMP_ACP_ARGS": args}), closing(self.client()) as client:
+                    with self.assertRaisesRegex(ACPError, "fixture/default.*fixture/model") as raised:
+                        client.chat.completions.create(
+                            model="fixture/model", messages=[{"role": "user", "content": "Do the task"}],
+                            timeout=5,
+                        )
+                self.assertTrue(raised.exception.prompt_dispatched)
+                verdict = self.profile.classify_api_error(raised.exception)
+                self.assertFalse(verdict["retryable"])
+                self.assertFalse(verdict["should_fallback"])
+        self.assertTrue((self.home / "prompt-cancelled").exists(), "The replacement model was not stopped")
+
+    def test_model_updates_that_keep_or_omit_the_requested_model_succeed(self):
+        for mode, model in (("model-unchanged", "fixture/model"), ("model-switch-reverted", None),
+                            ("model-switch-other-session", "fixture/model")):
+            with self.subTest(mode=mode, model=model):
+                args = shlex.join([str(Path(__file__).with_name("acp_peer.py")), mode])
+                with patch.dict(os.environ, {"HERMES_OMP_ACP_ARGS": args}), closing(self.client()) as client:
+                    response = client.chat.completions.create(
+                        model=model, messages=[{"role": "user", "content": "Do the task"}], timeout=5,
+                    )
+                self.assertEqual(response.choices[0].message.content, "answer")
+
     def test_timeout_budget_covers_initialize_new_session_and_model_selection(self):
         args = shlex.join([str(Path(__file__).with_name("acp_peer.py")), "budget"])
         with patch.dict(os.environ, {"HERMES_OMP_ACP_ARGS": args}), closing(self.client()) as client:
@@ -513,6 +566,7 @@ class ProviderTests(unittest.TestCase):
             with closing(self.client()) as client:
                 response = client.chat.completions.create(
                     model="fixture/model", messages=[{"role": "user", "content": "Look something up"}],
+                    tools=[{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}],
                     timeout=5,
                 )
 

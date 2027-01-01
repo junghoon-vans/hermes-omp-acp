@@ -11,7 +11,7 @@ from agent.acp_openai_bridge import (
     extract_tool_calls_from_text,
     render_tool_bridge_sections,
 )
-from agent.redact import redact_sensitive_text
+from agent.redact import redact_registered_vault_values, redact_sensitive_text
 
 from .errors import ACPCancelledError, ACPError
 
@@ -25,11 +25,6 @@ _ROLE_LABELS = {
 _PROMPT_PREAMBLE = (
     "You are being used as the active ACP agent backend for Hermes.",
     "Use ACP capabilities to complete tasks.",
-    (
-        "IMPORTANT: If you take an action with a tool, you MUST output tool calls using "
-        "<tool_call>{...}</tool_call> blocks with JSON exactly in OpenAI function-call shape."
-    ),
-    "If no tool is needed, answer normally.",
 )
 # ACP prompts are sent as text only, so these content parts cannot be forwarded.
 _MEDIA_PART_TYPES = {
@@ -46,7 +41,16 @@ def format_messages_as_prompt(
     tools: list[dict[str, Any]] | None = None,
     tool_choice: Any = None,
 ) -> str:
-    sections: list[str] = [*_PROMPT_PREAMBLE, *render_tool_bridge_sections(tools, tool_choice)]
+    sections: list[str] = [*_PROMPT_PREAMBLE]
+    if accepts_tool_calls(tools, tool_choice):
+        sections.extend((
+            (
+                "IMPORTANT: If you take an action with a Hermes tool, you MUST output tool calls using "
+                "<tool_call>{...}</tool_call> blocks with JSON exactly in OpenAI function-call shape."
+            ),
+            "If no Hermes tool is needed, answer normally.",
+            *render_tool_bridge_sections(tools, tool_choice),
+        ))
     transcript: list[str] = []
     tool_names: dict[str, str] = {}
     for message in (item for item in messages if isinstance(item, dict)):
@@ -72,6 +76,19 @@ def _history_json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e")
 
 
+def _redact_unescaped_vault_values(value: Any) -> Any:
+    if isinstance(value, str):
+        return redact_registered_vault_values(value)
+    if isinstance(value, dict):
+        return {
+            _redact_unescaped_vault_values(key): _redact_unescaped_vault_values(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_redact_unescaped_vault_values(item) for item in value]
+    return value
+
+
 def _render_tool_calls(tool_calls: Any, tool_names: dict[str, str]) -> list[str]:
     """Describe prior calls as history, not as executable tool-call syntax."""
     if not isinstance(tool_calls, (list, tuple)):
@@ -79,9 +96,19 @@ def _render_tool_calls(tool_calls: Any, tool_names: dict[str, str]) -> list[str]
     rendered = []
 
     def historical_value(value: Any, *, redact: bool = False) -> str:
-        if redact and isinstance(value, str):
-            value = redact_sensitive_text(value, force=True)
         try:
+            if redact and isinstance(value, str):
+                try:
+                    decoded = json.loads(value)
+                except ValueError:
+                    pass
+                else:
+                    scrubbed = _redact_unescaped_vault_values(decoded)
+                    if scrubbed != decoded:
+                        value = json.dumps(scrubbed, ensure_ascii=False)
+                value = redact_sensitive_text(value, force=True)
+            elif redact:
+                value = _redact_unescaped_vault_values(value)
             encoded = json.dumps(value, ensure_ascii=False)
         except (TypeError, ValueError, RecursionError):
             return '"[unserializable historical value omitted]"'
@@ -151,8 +178,13 @@ def _render_message_content(content: Any) -> str:
     return str(content).strip()
 
 
+def accepts_tool_calls(tools: Any, tool_choice: Any) -> bool:
+    """Whether the caller offered tools; otherwise ``<tool_call>`` text is only text."""
+    return bool(tools) and tool_choice != "none"
+
+
 def build_completion(
-    response_text: str, reasoning: str, model: str | None, *, stop_reason: str
+    response_text: str, reasoning: str, model: str | None, *, stop_reason: str, allow_tool_calls: bool
 ) -> Any:
     if stop_reason == "cancelled":
         raise ACPCancelledError("OMP ACP prompt cancelled.")
@@ -172,7 +204,7 @@ def build_completion(
             method="session/prompt",
             prompt_dispatched=True,
         )
-    if stop_reason == "end_turn":
+    if stop_reason == "end_turn" and allow_tool_calls:
         tool_calls, cleaned_text = extract_tool_calls_from_text(response_text)
     else:
         tool_calls, cleaned_text = [], response_text
