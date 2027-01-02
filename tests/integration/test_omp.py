@@ -14,6 +14,7 @@ from unittest.mock import patch
 from providers import get_provider_profile, register_provider
 
 from model_endpoint import ModelEndpoint
+from hermes_omp_acp._session import ACPRuntime
 from hermes_omp_acp.provider import register
 
 
@@ -68,6 +69,9 @@ class NativeOmpTests(unittest.TestCase):
         environment = {key: value for key, value in os.environ.items() if key in preserve}
         environment.update({
             "HOME": str(self.root), "HERMES_HOME": str(hermes_home),
+            # Hermes can install default plugins in a detached process that
+            # outlives CLI chat and races cleanup of the temporary profile.
+            "HERMES_DISABLE_LAZY_INSTALLS": "1",
             "PI_CODING_AGENT_DIR": str(agent_dir), "PYTHONDONTWRITEBYTECODE": "1",
             "OMP_INTEGRATION_COMMAND": str(Path(command).resolve()),
         })
@@ -112,6 +116,35 @@ class NativeOmpTests(unittest.TestCase):
                 self.assertEqual("".join(choice.delta.content or "" for choice in choices), self.token)
                 self.assertEqual(choices[-1].finish_reason, "stop")
         asyncio.run(exercise())
+        self.assert_native_read_and_model_selection()
+
+    def test_omp_1720_bootstrap_precedes_model_selection(self):
+        version = subprocess.run(
+            [os.environ["OMP_INTEGRATION_COMMAND"], "--version"],
+            text=True, capture_output=True, check=True,
+        ).stdout.strip().rpartition("/")[2]
+        if version != "17.2.0":
+            self.skipTest("Native peer is not OMP 17.2.0")
+        observed = []
+        request = ACPRuntime._request
+
+        async def record(runtime, state, method, awaitable):
+            if method in ("session/bootstrap", "session/set_config_option", "session/set_model"):
+                observed.append((method, state.callbacks.bootstrap_ready.is_set(),
+                                 state.callbacks.needs_omp_bootstrap))
+            return await request(runtime, state, method, awaitable)
+
+        with patch.object(ACPRuntime, "_request", new=record):
+            with closing(self.profile.create_client(acp_cwd=str(self.root))) as client:
+                response = client.chat.completions.create(
+                    model="fixture/model-b", timeout=40,
+                    messages=[{"role": "user", "content": f"Read {self.probe} and return only its contents."}],
+                )
+        self.assertEqual(response.choices[0].message.content, self.token)
+        self.assertTrue(any(affected for _, _, affected in observed), observed)
+        self.assertEqual(observed[0][0], "session/bootstrap")
+        self.assertTrue(observed[1][1], observed)
+        self.assertIn(observed[1][0], ("session/set_config_option", "session/set_model"))
         self.assert_native_read_and_model_selection()
 
     def test_provider_uses_the_mcp_server_from_the_omp_agent_directory(self):
@@ -265,6 +298,32 @@ assert get_running_pid() is None, "The test gateway did not stop"
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(self.token, result.stdout.splitlines())
         self.assert_native_read_and_model_selection()
+
+    def test_omp_fallback_to_another_model_is_an_error(self):
+        from hermes_omp_acp.errors import ACPError
+
+        self.endpoint.failing_models = {"model-a"}
+        version = subprocess.run(
+            [os.environ["OMP_INTEGRATION_COMMAND"], "--version"], text=True, capture_output=True, check=True,
+        ).stdout.strip().rpartition("/")[2]
+        # OMP before 17.2 does not tell the ACP client about a switch. There, check
+        # that a failing model is not replaced when no fallback is configured.
+        reports_switch = tuple(map(int, version.split(".")[:2])) >= (17, 2)
+        (self.root / ".omp" / "agent" / "config.yml").write_text(json.dumps({"retry": {
+            "maxRetries": 1, "baseDelayMs": 10,
+            "fallbackChains": {"fixture/model-a": ["fixture/model-b"]} if reports_switch else {},
+        }}))
+        with closing(self.profile.create_client(acp_cwd=str(self.root))) as client:
+            def request():
+                return client.chat.completions.create(
+                    model="fixture/model-a", messages=[{"role": "user", "content": "Hello"}], timeout=60,
+                )
+            if reports_switch:
+                with self.assertRaisesRegex(ACPError, "switched to 'fixture/model-b'"):
+                    request()
+            else:
+                request()
+                self.assertEqual({item["model"] for item in self.endpoint.requests}, {"model-a"})
 
     def test_gateway_style_agent_resolves_omitted_launch_arguments(self):
         result_path = self.root / "agent-result.json"

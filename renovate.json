@@ -1,0 +1,14 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended"
+  ],
+  "packageRules": [
+    {
+      "description": "Keep the ACP SDK compatible with the exact pin in official Hermes's acp extra. Revisit when upstream updates that pin.",
+      "matchDatasources": ["pypi"],
+      "matchPackageNames": ["agent-client-protocol"],
+      "allowedVersions": "==0.9.0"
+    }
+  ]
+}

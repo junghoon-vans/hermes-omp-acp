@@ -16,6 +16,32 @@ This is an explicit policy of the standalone client, not an inherited Copilot ha
 
 Hermes-owned tool calls are a separate path: when a model response returns a tool call for Hermes to execute, Hermes applies its own tool and approval mechanisms. That does not establish approval support for OMP's native ACP requests.
 
+### Tool calls in OMP's text
+
+ACP has no field for Hermes tool calls, so OMP returns them as `<tool_call>` text
+that the provider converts. Without offered tools, or with `tool_choice: none`,
+that text is left alone and the provider does not add the Hermes tool-call
+instructions or schemas to the prompt. This does not disable OMP's native tools.
+When tools are offered, the provider cannot tell a real
+call from one that OMP quotes from a file or web page. Hermes rejects names it has
+not enabled and applies its approval rules to the rest, so keep approvals on for
+tools with side effects.
+
+## Model changes during a request
+
+OMP can move to another model while answering, for example through
+`retry.fallbackChains`, which a project's own OMP configuration can also set. If
+you requested a model, the provider stops the request and reports the switch. Work
+done before the switch is not undone, and the request is not retried. Tracking
+starts with the successful selection response and ends at the prompt's terminal
+response, in the order ACP frames are received. Updates for other sessions are
+ignored.
+
+This needs OMP 17.2.0 or later. Earlier versions do not report the change, so the
+answer can come from the other model. With those versions, leave
+`retry.fallbackChains` empty and set `contextPromotion.enabled: false` in OMP's
+configuration; OMP 15.7.6 enables context promotion by default.
+
 ## What this means for writes
 
 The limitation does not mean every write is blocked. An operation that does not require a native permission request may execute under OMP's configured policy. The plugin does not change that policy.
@@ -62,9 +88,9 @@ The entry's map key becomes the ACP server name. Omitted argument lists and envi
 
 ### Feature and version boundaries
 
-The package minimum remains **OMP 15.7.6**. An optional feature can require a newer OMP without changing that baseline:
+The package minimum is **OMP 17.2.0**. The source review below compares historical MCP behavior in OMP 15.7.6 with OMP 18.12.6; it is not the supported version matrix.
 
-| Feature | OMP 15.7.6 | Source-reviewed OMP 18.12.6 |
+| Feature | Historical OMP 15.7.6 | Source-reviewed OMP 18.12.6 |
 | --- | --- | --- |
 | Client-provided MCP tools | Supported | Supported |
 | Stdio `env`, HTTP/SSE `headers`, including OMP's `!command` resolution | Forwarded; interpreted by OMP | Forwarded; interpreted by OMP |
@@ -99,7 +125,7 @@ This is a source-level finding for OMP 18.12.6, also checked against upstream `m
 
 ### Stored MCP OAuth reuse
 
-**OMP 18.12.6 is the first tagged release that connects the ACP MCP manager to the session's auth storage.** OMP 18.12.0 through 18.12.5 do not have that connection. The minimum supported OMP 15.7.6 therefore does not guarantee this optional feature.
+**OMP 18.12.6 is the first tagged release that connects the ACP MCP manager to the session's auth storage.** OMP 18.12.0 through 18.12.5 do not have that connection. The minimum supported OMP 17.2.0 does not provide this optional feature.
 
 Reuse requires all of the following:
 
@@ -122,7 +148,7 @@ export OMP_MCP_TIMEOUT_MS=120000
 
 OMP applies this to MCP requests across its servers, ahead of per-server values; `0` disables OMP's MCP timeout and the default is 30,000 ms. Putting the variable in a server's `env` config only changes that MCP child process's environment, not the OMP client's timeout.
 
-The provider's overall completion deadline still applies. Disabling or increasing OMP's MCP timeout does not extend that deadline. OMP 18.12.6 also has `OMP_MCP_STARTUP_TIMEOUT_MS`, which controls the initial discovery window rather than the request timeout; it is not available in the minimum 15.7.6 release. Restart a running gateway after changing its environment.
+The provider's overall completion deadline still applies. Disabling or increasing OMP's MCP timeout does not extend that deadline. OMP 18.12.6 also has `OMP_MCP_STARTUP_TIMEOUT_MS`, which controls the initial discovery window rather than the request timeout; do not rely on it across all supported versions. Restart a running gateway after changing its environment.
 
 ### Launch and transport checks
 

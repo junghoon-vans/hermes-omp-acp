@@ -21,9 +21,9 @@ as a Hermes tool.
 
 ## Requirements
 
-- **Hermes 0.21.4+** and its compatible Python: 3.11–3.13 for Hermes 0.21.4;
-  3.14 for Hermes 0.22.x.
-- **OMP 15.7.6+**, authenticated with an available model, and `omp` on the
+- **Hermes 0.22.5+** and its compatible Python. CI tests the minimum with Python
+  3.14.
+- **OMP 17.2.0+**, authenticated with an available model, and `omp` on the
   Hermes process's `PATH`.
 - **ACP SDK compatibility:** `agent-client-protocol>=0.9.0,<0.10.0`.
   Preserve Hermes's official SDK pin; do not bypass dependency conflicts.
