@@ -24,18 +24,29 @@ jobs:
       sha: ${{ steps.release.outputs.sha }}
       environment: ${{ steps.release.outputs.environment }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check out the release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/tags/${{ github.event.release.tag_name || inputs.tag }}
+          path: source
+          persist-credentials: false
+      - name: Check out the workflow's build lock
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: release-policy
+          sparse-checkout: .github/build-constraints.txt
+          sparse-checkout-cone-mode: false
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.15'
       - name: Install manifest parser
         run: |
-          python -m pip install --require-hashes --only-binary :all: -r .github/build-constraints.txt
+          python -m pip install --require-hashes --only-binary :all: -r release-policy/.github/build-constraints.txt
       - name: Validate release tag and package version
         id: release
+        working-directory: source
         env:
           RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
           PUBLISH_ENVIRONMENT: ${{ github.event_name == 'release' && 'pypi' || 'testpypi' }}

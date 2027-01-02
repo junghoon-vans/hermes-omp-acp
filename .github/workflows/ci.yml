@@ -29,9 +29,20 @@ jobs:
     outputs:
       digests: ${{ steps.digest.outputs.digests }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check out the source to build
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref || github.sha }}
+          path: source
+          persist-credentials: false
+      # The local reusable workflow runs from the caller's workflow revision.
+      - name: Check out the workflow's build lock
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: release-policy
+          sparse-checkout: .github/build-constraints.txt
+          sparse-checkout-cone-mode: false
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
@@ -39,22 +50,31 @@ jobs:
           python-version: "3.14"
           enable-cache: false
       - name: Build with hash-locked dependencies
-        run: uv build --out-dir dist --build-constraints .github/build-constraints.txt --require-hashes
+        working-directory: source
+        run: |
+          uv build --out-dir "$RUNNER_TEMP/dist" \
+            --build-constraints "$GITHUB_WORKSPACE/release-policy/.github/build-constraints.txt" \
+            --require-build-hashes
       - name: Record checksums
         id: digest
-        working-directory: dist
+        shell: bash
+        working-directory: ${{ runner.temp }}/dist
         run: |
-          {
-            echo 'digests<<END_OF_DIGESTS'
-            sha256sum -- *.whl *.tar.gz
-            echo 'END_OF_DIGESTS'
-          } | tee -a "$GITHUB_OUTPUT"
+          shopt -s nullglob
+          wheels=(*.whl)
+          sdists=(*.tar.gz)
+          if (( ${#wheels[@]} != 1 || ${#sdists[@]} != 1 )); then
+            echo "::error::Expected one wheel and one sdist; found ${#wheels[@]} wheel(s) and ${#sdists[@]} sdist(s)."
+            exit 1
+          fi
+          digests=$(sha256sum -- "${wheels[0]}" "${sdists[0]}")
+          printf 'digests<<END_OF_DIGESTS\n%s\nEND_OF_DIGESTS\n' "$digests" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: provider-distributions
           path: |
-            dist/*.whl
-            dist/*.tar.gz
+            ${{ runner.temp }}/dist/*.whl
+            ${{ runner.temp }}/dist/*.tar.gz
           if-no-files-found: error
 
   pm-git-install:
