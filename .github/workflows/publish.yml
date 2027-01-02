@@ -24,17 +24,29 @@ jobs:
       sha: ${{ steps.release.outputs.sha }}
       environment: ${{ steps.release.outputs.environment }}
     steps:
-      - uses: actions/checkout@v7.0.1
+      - name: Check out the release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/tags/${{ github.event.release.tag_name || inputs.tag }}
+          path: source
           persist-credentials: false
-      - uses: actions/setup-python@v7
+      - name: Check out the workflow's build lock
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: release-policy
+          sparse-checkout: .github/build-constraints.txt
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.15'
       - name: Install manifest parser
-        run: python -m pip install 'PyYAML>=6,<7'
+        run: |
+          python -m pip install --require-hashes --only-binary :all: -r release-policy/.github/build-constraints.txt
       - name: Validate release tag and package version
         id: release
+        working-directory: source
         env:
           RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
           PUBLISH_ENVIRONMENT: ${{ github.event_name == 'release' && 'pypi' || 'testpypi' }}
@@ -54,15 +66,24 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: provider-distributions
           path: dist
+      - name: Verify the files are the ones the build job produced
+        env:
+          DIGESTS: ${{ needs.compatibility.outputs.digests }}
+        run: |
+          printf '%s\n' "$DIGESTS" > "$RUNNER_TEMP/SHA256SUMS"
+          cd dist
+          sha256sum --check --strict "$RUNNER_TEMP/SHA256SUMS"
+          # Reject files that the build job did not list.
+          diff <(find . -mindepth 1 -printf '%P\n' | sort) <(awk '{print $2}' "$RUNNER_TEMP/SHA256SUMS" | sort)
       - name: Publish to TestPyPI
         if: needs.prepare.outputs.environment == 'testpypi'
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           repository-url: https://test.pypi.org/legacy/
       - name: Publish to PyPI
         if: needs.prepare.outputs.environment == 'pypi'
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

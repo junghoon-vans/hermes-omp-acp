@@ -7,6 +7,7 @@ on:
     # GitHub does not apply path filters to tag pushes.
     paths: &nix_packaging_paths
       - '.github/workflows/nix.yml'
+      - '.github/build-constraints.txt'
       - '.github/scripts/prepare_release.py'
       - 'flake.nix'
       - 'flake.lock'
@@ -32,15 +33,16 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: cachix/install-nix-action@v32
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         if: github.ref_type == 'tag'
         with:
           python-version: '3.15'
       - name: Install manifest parser
         if: github.ref_type == 'tag'
-        run: python -m pip install 'PyYAML>=6,<7'
+        run: |
+          python -m pip install --require-hashes --only-binary :all: -r .github/build-constraints.txt
       - name: Validate release tag and Nix package version
         if: github.ref_type == 'tag'
         env:

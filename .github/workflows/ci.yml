@@ -11,11 +11,72 @@ on:
         description: Immutable commit to validate for publication
         required: true
         type: string
+    outputs:
+      digests:
+        description: SHA-256 checksums of the built distributions, in sha256sum format
+        value: ${{ jobs.build.outputs.digests }}
 
 permissions:
   contents: read
 
 jobs:
+  # Published files come from this job only. Keep third-party code other than the
+  # hash-locked build backend, and shared caches, out of it.
+  build:
+    name: Build distributions
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      digests: ${{ steps.digest.outputs.digests }}
+    steps:
+      - name: Check out the source to build
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          path: source
+          persist-credentials: false
+      # The local reusable workflow runs from the caller's workflow revision.
+      - name: Check out the workflow's build lock
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: release-policy
+          sparse-checkout: .github/build-constraints.txt
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.8"
+          python-version: "3.14"
+          enable-cache: false
+      - name: Build with hash-locked dependencies
+        working-directory: source
+        run: |
+          uv build --out-dir "$RUNNER_TEMP/dist" \
+            --build-constraints "$GITHUB_WORKSPACE/release-policy/.github/build-constraints.txt" \
+            --require-build-hashes
+      - name: Record checksums
+        id: digest
+        shell: bash
+        working-directory: ${{ runner.temp }}/dist
+        run: |
+          shopt -s nullglob
+          wheels=(*.whl)
+          sdists=(*.tar.gz)
+          if (( ${#wheels[@]} != 1 || ${#sdists[@]} != 1 )); then
+            echo "::error::Expected one wheel and one sdist; found ${#wheels[@]} wheel(s) and ${#sdists[@]} sdist(s)."
+            exit 1
+          fi
+          digests=$(sha256sum -- "${wheels[0]}" "${sdists[0]}")
+          printf 'digests<<END_OF_DIGESTS\n%s\nEND_OF_DIGESTS\n' "$digests" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: provider-distributions
+          path: |
+            ${{ runner.temp }}/dist/*.whl
+            ${{ runner.temp }}/dist/*.tar.gz
+          if-no-files-found: error
+
   pm-git-install:
     name: ${{ matrix.name }}
     runs-on: ubuntu-latest
@@ -29,10 +90,10 @@ jobs:
           - name: Latest Hermes PM Git install / Python 3.14
             hermes_ref: latest
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref || github.sha }}
-      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.14"
       - &resolve-hermes
@@ -50,7 +111,7 @@ jobs:
           sha=$(gh api "repos/NousResearch/hermes-agent/commits/$ref" --jq '.sha')
           echo "ref=$sha" >> "$GITHUB_OUTPUT"
           echo "Hermes ref: $ref ($sha)"
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: NousResearch/hermes-agent
           ref: ${{ steps.hermes.outputs.ref }}
@@ -64,6 +125,7 @@ jobs:
 
   compatibility:
     name: ${{ matrix.name }}
+    needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -78,32 +140,31 @@ jobs:
             hermes_ref: bf0203a794a07aac3ff764972ab9087baa4e4f4e
             hermes_extra: acp
             omp: "17.2.0"
-            upload_artifact: false
           - name: Latest Hermes / OMP
             python: "3.14"
             hermes_ref: latest
             hermes_extra: acp
             omp: latest
-            upload_artifact: false
           - name: Hermes 0.22.5 / latest OMP (all extras)
             python: "3.14"
             hermes_ref: bf0203a794a07aac3ff764972ab9087baa4e4f4e
             hermes_extra: all
             omp: latest
-            upload_artifact: true
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref || github.sha }}
-      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: ${{ matrix.python }}
-      - name: Build distributions
-        run: |
-          uv build --out-dir dist
-          uvx --from twine twine check --strict dist/*
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: provider-distributions
+          path: dist
+      - name: Check distribution metadata
+        run: uvx --from twine==7.0.0 twine check --strict dist/*
       - *resolve-hermes
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: NousResearch/hermes-agent
           ref: ${{ steps.hermes.outputs.ref }}
@@ -194,7 +255,7 @@ jobs:
               f"provider: {sdk_requirement}; installed SDK: {sdk_version}"
           )
           PY
-      - uses: oven-sh/setup-bun@v2.2.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: latest
       - name: Install the OMP release
@@ -218,9 +279,3 @@ jobs:
         run: |
           export PYTHONPATH="$GITHUB_WORKSPACE/.hermes-upstream"
           uv run --project .hermes-upstream --no-sync python -P -m unittest discover -s tests/integration -v
-      - uses: actions/upload-artifact@v7
-        if: matrix.upload_artifact == true
-        with:
-          name: provider-distributions
-          path: dist/*
-          if-no-files-found: error
