@@ -1,3 +1,4 @@
+import asyncio
 import os
 from pathlib import Path
 import sys
@@ -92,6 +93,35 @@ class ShutdownLifecycleTests(unittest.TestCase):
         self.assertGreater(elapsed, 1.0, "The peer must keep cleanup active past the request deadline")
         self.assertLess(elapsed, 8.0)
         self._assert_reaped(self, pid)
+
+    def test_received_result_survives_teardown_crossing_the_deadline(self):
+        client = self._client("slow-exit")
+        for request, expected in (
+            (lambda: client.chat.completions.create(
+                model=None, messages=[{"role": "user", "content": "Do the task"}], timeout=1.5,
+            ).choices[0].message.content, "DONE"),
+            (lambda: client.list_models(timeout_seconds=1.5), []),
+        ):
+            with self.subTest(expected=expected):
+                started = time.monotonic()
+                self.assertEqual(request(), expected)
+                self.assertGreater(time.monotonic() - started, 1.5, "Teardown must cross the deadline")
+                self._assert_reaped(self, self._peer_pid())
+
+    def test_caller_cancellation_during_teardown_still_propagates(self):
+        async def exercise():
+            request = asyncio.create_task(self._client("slow-exit").chat.completions.create(
+                model=None, messages=[{"role": "user", "content": "Do the task"}], timeout=30,
+            ))
+            async with asyncio.timeout(10):
+                while not (self.home / "teardown-started").exists():
+                    await asyncio.sleep(0.01)
+            request.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await request
+
+        asyncio.run(exercise())
+        self._assert_reaped(self, self._peer_pid())
 
 
 if __name__ == "__main__":
